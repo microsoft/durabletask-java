@@ -878,14 +878,12 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
      * <p>
      * <b>Deprecation notice:</b> this method relies on the proto fields
      * {@code OrchestratorResponse.isPartial} and {@code OrchestratorResponse.chunkIndex}, which are
-     * marked {@code [deprecated=true]} in {@code orchestrator_service.proto}. The long-term
-     * replacement is large-payload externalization via the gRPC interceptor and
-     * {@code WORKER_CAPABILITY_LARGE_PAYLOADS} (see
-     * {@link DurableTaskGrpcWorkerBuilder#setSupportsLargePayloads(boolean)}); chunking remains
-     * only as a transitional fallback for workers that cannot configure an external payload
-     * store. The deprecated fields are still honored by current backends, but a future backend
-     * that stops reading them would silently treat chunked responses as completion-on-chunk-0
-     * and drop subsequent chunks. Prefer enabling large-payload externalization.
+     * marked {@code [deprecated=true]} in {@code orchestrator_service.proto}. Azure Durable Task
+     * Scheduler does not buffer chunks: a request with {@code isPartial=true} or a present
+     * {@code chunkIndex} fails the orchestration with a non-retriable error, even if the RPC
+     * returns {@code OK}. Disconnecting does not undo that failure. Other sidecars may support
+     * the legacy chunk format. For DTS, use large-payload externalization rather than relying
+     * on chunking (see {@link DurableTaskGrpcWorkerBuilder#setSupportsLargePayloads(boolean)}).
      */
     private void completeOrchestratorTaskWithChunking(OrchestratorResponse response) {
         int maxChunkBytes = this.maxChunkSizeBytes;
