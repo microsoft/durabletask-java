@@ -119,12 +119,26 @@ through `DurableTaskSchedulerClientOptions`, `DurableTaskSchedulerWorkerOptions`
 or the corresponding `DurableTaskSchedulerClientExtensions` and
 `DurableTaskSchedulerWorkerExtensions` convenience methods.
 
+### Worker recovery and rolling upgrades
+
 Workers configured with `DurableTaskSchedulerWorkerExtensions` reconnect their
 work-item stream if abandonment cannot be confirmed. A confirmed abandonment
 or a `NOT_FOUND` response (the worker no longer owns the delivery) leaves the
 stream open. The worker allows up to 30 seconds for the current read and other
 handlers to finish before cancelling the stream, not the handlers. An activity
 still running at that point can overlap redelivery; keep side effects idempotent.
+To disable recovery on an upgraded worker, call `setReconnectOnUnconfirmedAbandonment(false)`
+**after** configuring the Scheduler builder.
+
+Old and new workers can share a task hub during rollout. There is no change to
+the wire protocol, orchestration history, or completion tokens. Only an upgraded
+worker can recover its own stream; an eligible worker of either version can
+receive redelivered work. An older worker can still strand its own delivery.
+
+Within one application, upgrade `durabletask-client` and `durabletask-azuremanaged`
+together, or upgrade the client first. The new Scheduler extension calls a new
+client builder method: forcing an older client JAR can cause `NoSuchMethodError`
+at worker setup. An older extension with a newer client retains the old default.
 
 If you pass a Scheduler channel directly to `DurableTaskGrpcWorkerBuilder.grpcChannel`,
 set `setReconnectOnUnconfirmedAbandonment(true)` on the builder to opt in.

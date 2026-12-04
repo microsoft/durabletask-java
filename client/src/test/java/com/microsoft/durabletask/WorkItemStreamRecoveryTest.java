@@ -25,6 +25,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -54,6 +55,8 @@ class WorkItemStreamRecoveryTest {
         server.shutdownNow();
         if (worker != null) {
             worker.close();
+        }
+        if (reader != null) {
             reader.join(5000);
             assertFalse(reader.isAlive());
         }
@@ -66,11 +69,15 @@ class WorkItemStreamRecoveryTest {
         }
         worker = builder.addEntity("counter", () -> op -> 1)
                 .addOrchestration(new TaskOrchestrationFactory() {
+                    @Override
                     public String getName() { return "hello"; }
+                    @Override
                     public TaskOrchestration create() { return ctx -> ctx.complete("done"); }
                 })
                 .addActivity(new TaskActivityFactory() {
+                    @Override
                     public String getName() { return "echo"; }
+                    @Override
                     public TaskActivity create() { return ctx -> "done"; }
                 }).build();
         reader = new Thread(worker::startAndBlock);
@@ -192,6 +199,27 @@ class WorkItemStreamRecoveryTest {
             assertTrue(subscription.cancelled.await(5, SECONDS));
         } finally {
             threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void drainingDoesNotImposeAPhaserPartyLimitOnConcurrentDeliveries() throws Exception {
+        int deliveries = 65_535; // A Phaser also needs a party for the reader, and would reject the last delivery.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger completed = new AtomicInteger();
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofSeconds(30))) {
+            executor.submit(() -> { release.await(); return null; });
+            for (int i = 0; i < deliveries; i++) {
+                stream.submitEntity(executor, "entity", completed::incrementAndGet, () -> fail("Unexpected abandonment"));
+            }
+            stream.abandon("original", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            release.countDown();
+            stream.finishDispatching();
+            assertEquals(deliveries, completed.get());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
         }
     }
 

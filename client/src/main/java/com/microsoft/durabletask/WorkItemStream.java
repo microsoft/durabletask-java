@@ -13,8 +13,9 @@ import java.time.Duration;
 import java.util.Iterator;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Phaser;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -23,8 +24,8 @@ final class WorkItemStream implements AutoCloseable {
     private static final Logger logger = Logger.getLogger(DurableTaskGrpcWorker.class.getPackage().getName());
     private final Context.CancellableContext readContext;
     private final Duration drainTimeout;
-    // The reader is a party until it has dispatched any delivery returned by its last read.
-    private final Phaser handlers = new Phaser(1);
+    private final AtomicInteger pending;
+    private final CountDownLatch drained;
     private volatile boolean draining;
     private volatile boolean settled;
     private boolean closed;
@@ -33,6 +34,9 @@ final class WorkItemStream implements AutoCloseable {
     WorkItemStream(boolean enableRecovery, Duration drainTimeout) {
         this.readContext = enableRecovery ? Context.current().withCancellation() : null;
         this.drainTimeout = drainTimeout;
+        // Count the reader until it hands off its last delivery. Disabled workers need no accounting.
+        this.pending = enableRecovery ? new AtomicInteger(1) : null;
+        this.drained = enableRecovery ? new CountDownLatch(1) : null;
     }
 
     Iterator<WorkItem> open(TaskHubSidecarServiceBlockingStub client, GetWorkItemsRequest request) {
@@ -49,7 +53,7 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     boolean isDraining() {
-        return this.draining;
+        return this.readContext != null && this.draining;
     }
 
     long nextSettlementBackoffSeconds(long previous) {
@@ -61,7 +65,7 @@ final class WorkItemStream implements AutoCloseable {
     void completeInline(String instanceId, Runnable complete, Runnable abandon) {
         try {
             complete.run();
-            this.settled = true;
+            recordSettlement();
         } catch (RuntimeException e) {
             if (this.readContext == null && e instanceof StatusRuntimeException) {
                 throw e; // Preserve the generic worker's transport-error retry path.
@@ -72,16 +76,18 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     void submitEntity(ExecutorService executor, String instanceId, Runnable processAndComplete, Runnable abandon) {
-        this.handlers.register();
+        if (this.pending != null) {
+            this.pending.incrementAndGet();
+        }
         executor.submit(() -> {
             try {
                 processAndComplete.run();
-                this.settled = true;
+                recordSettlement();
             } catch (RuntimeException e) {
                 logger.log(Level.WARNING, "Failed to process entity batch for '" + instanceId + "'. Abandoning work item.", e);
                 abandon(instanceId, abandon);
             } finally {
-                this.handlers.arriveAndDeregister();
+                finishDelivery();
             }
         });
     }
@@ -89,7 +95,7 @@ final class WorkItemStream implements AutoCloseable {
     void abandon(String instanceId, Runnable abandon) {
         try {
             abandon.run();
-            this.settled = true;
+            recordSettlement();
         } catch (RuntimeException e) {
             if (this.readContext != null && e instanceof StatusRuntimeException
                     && ((StatusRuntimeException) e).getStatus().getCode() == Status.Code.NOT_FOUND) {
@@ -117,15 +123,27 @@ final class WorkItemStream implements AutoCloseable {
                 logger.warning("Work-item stream drain timed out; releasing outstanding deliveries.");
                 // A read or an inline handler may still be blocked on the dispatch thread.
                 readContext.cancel(null);
-                handlers.forceTermination();
+                drained.countDown();
             }
         }, this.drainTimeout.toMillis());
     }
 
     void finishDispatching() throws InterruptedException {
-        int phase = this.handlers.arriveAndDeregister();
-        if (this.draining) {
-            this.handlers.awaitAdvanceInterruptibly(phase);
+        finishDelivery();
+        if (isDraining()) {
+            this.drained.await();
+        }
+    }
+
+    private void finishDelivery() {
+        if (this.pending != null && this.pending.decrementAndGet() == 0) {
+            this.drained.countDown();
+        }
+    }
+
+    private void recordSettlement() {
+        if (this.readContext != null && !this.settled) {
+            this.settled = true;
         }
     }
 

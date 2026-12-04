@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -216,7 +217,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
 
         long settlementBackoffSeconds = 0;
         while (!Thread.currentThread().isInterrupted() && !this.workItemExecutor.isShutdown()) {
-            long retryDelaySeconds = 0;
+            long retryDelayMillis = 0;
             WorkItemStream stream = new WorkItemStream(this.reconnectOnUnconfirmedAbandonment, Duration.ofSeconds(30));
             try {
                 Iterator<WorkItem> workItemStream = stream.open(this.sidecarClient, this.getWorkItemsRequest);
@@ -563,18 +564,20 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                     logger.log(Level.WARNING, String.format("Unexpected failure connecting to %s", this.getSidecarAddress()), e);
                 }
 
-                retryDelaySeconds = 5;
+                retryDelayMillis = 5000;
             } finally {
                 stream.close();
             }
 
             settlementBackoffSeconds = stream.nextSettlementBackoffSeconds(settlementBackoffSeconds);
             if (stream.isDraining()) {
-                retryDelaySeconds = settlementBackoffSeconds;
-                logger.log(Level.INFO, "Reconnecting after unconfirmed abandonment in {0} second(s).", retryDelaySeconds);
+                // Spread a fleet's reconnects across the upper half of the backoff window.
+                long windowMillis = TimeUnit.SECONDS.toMillis(settlementBackoffSeconds);
+                retryDelayMillis = ThreadLocalRandom.current().nextLong(windowMillis / 2, windowMillis + 1);
+                logger.log(Level.INFO, "Reconnecting after unconfirmed abandonment in {0} ms.", retryDelayMillis);
             }
             try {
-                TimeUnit.SECONDS.sleep(retryDelaySeconds);
+                TimeUnit.MILLISECONDS.sleep(retryDelayMillis);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
