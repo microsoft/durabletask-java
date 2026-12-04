@@ -63,6 +63,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
 
     private final TaskHubSidecarServiceBlockingStub sidecarClient;
     private final boolean supportsLargePayloads;
+    private final boolean reconnectOnUnconfirmedAbandonment;
     private final int maxChunkSizeBytes;
     private final int largePayloadThresholdBytes;
     private final int largePayloadTokenSizeBytes;
@@ -107,6 +108,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
 
         this.sidecarClient = TaskHubSidecarServiceGrpc.newBlockingStub(sidecarGrpcChannel);
         this.supportsLargePayloads = builder.supportsLargePayloads;
+        this.reconnectOnUnconfirmedAbandonment = builder.reconnectOnUnconfirmedAbandonment;
         this.maxChunkSizeBytes = builder.maxChunkSizeBytes;
         this.largePayloadThresholdBytes = builder.largePayloadThresholdBytes;
         this.largePayloadTokenSizeBytes = builder.largePayloadTokenSizeBytes;
@@ -212,11 +214,13 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                 this.dataConverter,
                 logger);
 
-        // TODO: How do we interrupt manually?
-        while (true) {
+        long settlementBackoffSeconds = 0;
+        while (!Thread.currentThread().isInterrupted() && !this.workItemExecutor.isShutdown()) {
+            long retryDelaySeconds = 0;
+            WorkItemStream stream = new WorkItemStream(this.reconnectOnUnconfirmedAbandonment, Duration.ofSeconds(30));
             try {
-                Iterator<WorkItem> workItemStream = this.sidecarClient.getWorkItems(this.getWorkItemsRequest);
-                while (workItemStream.hasNext()) {
+                Iterator<WorkItem> workItemStream = stream.open(this.sidecarClient, this.getWorkItemsRequest);
+                while (!stream.isDraining() && workItemStream.hasNext()) {
                     WorkItem workItem = workItemStream.next();
                     RequestCase requestType = workItem.getRequestCase();
                     if (requestType == RequestCase.ORCHESTRATORREQUEST) {
@@ -371,7 +375,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                                     .setCompletionToken(workItem.getCompletionToken())
                                     .build();
 
-                            this.completeOrchestratorTaskOrAbandon(response);
+                            this.completeOrchestratorTaskOrAbandon(stream, response);
                         } else {
                             switch(versioningOptions.getFailureStrategy()) {
                                 case FAIL:
@@ -393,14 +397,14 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                                         .addActions(action)
                                         .build();
 
-                                    this.completeOrchestratorTaskOrAbandon(response);
+                                    this.completeOrchestratorTaskOrAbandon(stream, response);
                                     break;
                                 // Reject and default share the same behavior as it does not change the orchestration to a terminal state.
                                 case REJECT:
                                 default:
-                                    this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
-                                        .setCompletionToken(workItem.getCompletionToken())
-                                        .build());
+                                    stream.abandon(orchestratorRequest.getInstanceId(), () ->
+                                        this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
+                                                .setCompletionToken(workItem.getCompletionToken()).build()));
                             }
                         }                        
                     } else if (requestType == RequestCase.ACTIVITYREQUEST) {
@@ -452,42 +456,20 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                             responseBuilder.setFailureDetails(failureDetails);
                         }
 
-                        try {
-                            this.sidecarClient.completeActivityTask(responseBuilder.build());
-                        } catch (StatusRuntimeException e) {
-                            throw e;
-                        } catch (RuntimeException e) {
-                            logger.log(Level.WARNING,
-                                    "Failed to complete activity for '" + activityInstanceId
-                                            + "'. Abandoning work item.", e);
-                            this.sidecarClient.abandonTaskActivityWorkItem(AbandonActivityTaskRequest.newBuilder()
-                                    .setCompletionToken(workItem.getCompletionToken())
-                                    .build());
-                        }
+                        stream.completeInline(activityInstanceId, () -> this.sidecarClient.completeActivityTask(responseBuilder.build()),
+                                () -> this.sidecarClient.abandonTaskActivityWorkItem(AbandonActivityTaskRequest.newBuilder()
+                                        .setCompletionToken(workItem.getCompletionToken()).build()));
                     } else if (requestType == RequestCase.ENTITYREQUEST) {
                         EntityBatchRequest entityRequest = workItem.getEntityRequest();
-                        this.workItemExecutor.submit(() -> {
-                            try {
-                                EntityBatchResult result = taskEntityExecutor.execute(entityRequest);
-                                EntityBatchResult responseWithToken = result.toBuilder()
-                                        .setCompletionToken(workItem.getCompletionToken())
-                                        .build();
-                                this.sidecarClient.completeEntityTask(responseWithToken);
-                            } catch (Exception e) {
-                                logger.log(Level.WARNING,
-                                        String.format("Failed to execute entity batch for '%s'. Abandoning work item.",
-                                                entityRequest.getInstanceId()),
-                                        e);
-                                this.sidecarClient.abandonTaskEntityWorkItem(
-                                        AbandonEntityTaskRequest.newBuilder()
-                                                .setCompletionToken(workItem.getCompletionToken())
-                                                .build());
-                            }
-                        });
+                        stream.submitEntity(this.workItemExecutor, entityRequest.getInstanceId(), () -> {
+                            EntityBatchResult result = taskEntityExecutor.execute(entityRequest);
+                            this.sidecarClient.completeEntityTask(result.toBuilder()
+                                    .setCompletionToken(workItem.getCompletionToken()).build());
+                        }, () -> abandonEntity(workItem));
                     } else if (requestType == RequestCase.ENTITYREQUESTV2) {
                         EntityRequest entityRequestV2 = workItem.getEntityRequestV2();
-                        this.workItemExecutor.submit(() -> {
-                            try {
+                        stream.submitEntity(this.workItemExecutor, entityRequestV2.getInstanceId(),
+                            () -> {
                                 // Convert V2 (history-based) format to V1 (flat) format
                                 EntityBatchRequest.Builder batchBuilder = EntityBatchRequest.newBuilder()
                                         .setInstanceId(entityRequestV2.getInstanceId());
@@ -559,17 +541,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                                     responseBuilder.addAllOperationInfos(operationInfos);
                                 }
                                 this.sidecarClient.completeEntityTask(responseBuilder.build());
-                            } catch (Exception e) {
-                                logger.log(Level.WARNING,
-                                        String.format("Failed to execute V2 entity batch for '%s'. Abandoning work item.",
-                                                entityRequestV2.getInstanceId()),
-                                        e);
-                                this.sidecarClient.abandonTaskEntityWorkItem(
-                                        AbandonEntityTaskRequest.newBuilder()
-                                                .setCompletionToken(workItem.getCompletionToken())
-                                                .build());
-                            }
-                        });
+                            }, () -> abandonEntity(workItem));
                     }
                     else if (requestType == RequestCase.HEALTHPING)
                     {
@@ -578,6 +550,10 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                         logger.log(Level.WARNING, "Received and dropped an unknown '{0}' work-item from the sidecar.", requestType);
                     }
                 }
+                stream.finishDispatching();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
             } catch (StatusRuntimeException e) {
                 if (e.getStatus().getCode() == Status.Code.UNAVAILABLE) {
                     logger.log(Level.INFO, "The sidecar at address {0} is unavailable. Will continue retrying.", this.getSidecarAddress());
@@ -587,29 +563,34 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                     logger.log(Level.WARNING, String.format("Unexpected failure connecting to %s", this.getSidecarAddress()), e);
                 }
 
-                // Retry after 5 seconds
-                try {
-                    Thread.sleep(5000);
-                } catch (InterruptedException ex) {
-                    break;
-                }
+                retryDelaySeconds = 5;
+            } finally {
+                stream.close();
+            }
+
+            settlementBackoffSeconds = stream.nextSettlementBackoffSeconds(settlementBackoffSeconds);
+            if (stream.isDraining()) {
+                retryDelaySeconds = settlementBackoffSeconds;
+                logger.log(Level.INFO, "Reconnecting after unconfirmed abandonment in {0} second(s).", retryDelaySeconds);
+            }
+            try {
+                TimeUnit.SECONDS.sleep(retryDelaySeconds);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
             }
         }
     }
 
-    private void completeOrchestratorTaskOrAbandon(OrchestratorResponse response) {
-        try {
-            this.completeOrchestratorTaskWithChunking(response);
-        } catch (StatusRuntimeException e) {
-            throw e;
-        } catch (RuntimeException e) {
-            logger.log(Level.WARNING,
-                    "Failed to complete orchestrator for '" + response.getInstanceId()
-                            + "'. Abandoning work item.", e);
-            this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
-                    .setCompletionToken(response.getCompletionToken())
-                    .build());
-        }
+    private void completeOrchestratorTaskOrAbandon(WorkItemStream stream, OrchestratorResponse response) {
+        stream.completeInline(response.getInstanceId(), () -> this.completeOrchestratorTaskWithChunking(response),
+                () -> this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
+                        .setCompletionToken(response.getCompletionToken()).build()));
+    }
+
+    private void abandonEntity(WorkItem workItem) {
+        this.sidecarClient.abandonTaskEntityWorkItem(AbandonEntityTaskRequest.newBuilder()
+                .setCompletionToken(workItem.getCompletionToken()).build());
     }
 
     /**

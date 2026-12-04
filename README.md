@@ -119,6 +119,18 @@ through `DurableTaskSchedulerClientOptions`, `DurableTaskSchedulerWorkerOptions`
 or the corresponding `DurableTaskSchedulerClientExtensions` and
 `DurableTaskSchedulerWorkerExtensions` convenience methods.
 
+Workers configured with `DurableTaskSchedulerWorkerExtensions` reconnect their
+work-item stream if abandonment cannot be confirmed. A confirmed abandonment
+or a `NOT_FOUND` response (the worker no longer owns the delivery) leaves the
+stream open. The worker allows up to 30 seconds for the current read and other
+handlers to finish before cancelling the stream, not the handlers. An activity
+still running at that point can overlap redelivery; keep side effects idempotent.
+
+If you pass a Scheduler channel directly to `DurableTaskGrpcWorkerBuilder.grpcChannel`,
+set `setReconnectOnUnconfirmedAbandonment(true)` on the builder to opt in.
+Leave it disabled for other backends unless they release outstanding deliveries
+on disconnect and reject stale completion tokens.
+
 ### Token audience
 
 Set `resourceId` using `setResourceId(...)` on either options class, the optional
