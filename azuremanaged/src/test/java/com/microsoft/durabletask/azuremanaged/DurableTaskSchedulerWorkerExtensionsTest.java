@@ -41,6 +41,7 @@ public class DurableTaskSchedulerWorkerExtensionsTest {
         
         // Assert
         verify(mockBuilder).grpcChannel(any(Channel.class));
+        verify(mockBuilder).setReconnectOnUnconfirmedAbandonment(true);
     }
     
     @Test
@@ -73,6 +74,7 @@ public class DurableTaskSchedulerWorkerExtensionsTest {
         
         // Assert
         verify(mockBuilder).grpcChannel(any(Channel.class));
+        verify(mockBuilder).setReconnectOnUnconfirmedAbandonment(true);
     }
     
     @Test

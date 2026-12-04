@@ -1,0 +1,322 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+package com.microsoft.durabletask;
+
+import com.microsoft.durabletask.implementation.protobuf.OrchestratorService.*;
+import com.microsoft.durabletask.implementation.protobuf.TaskHubSidecarServiceGrpc;
+import io.grpc.ManagedChannel;
+import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.ServerCallStreamObserver;
+import io.grpc.stub.StreamObserver;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import java.time.Duration;
+import java.util.Iterator;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorkItemStreamRecoveryTest {
+    private static final WorkItem PING = WorkItem.newBuilder().setHealthPing(HealthPing.getDefaultInstance()).build();
+    private final Sidecar sidecar = new Sidecar();
+    private Server server;
+    private ManagedChannel channel;
+    private DurableTaskGrpcWorker worker;
+    private Thread reader;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        String name = InProcessServerBuilder.generateName();
+        server = InProcessServerBuilder.forName(name).directExecutor().addService(sidecar).build().start();
+        channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        if (reader != null) {
+            reader.interrupt();
+        }
+        channel.shutdownNow();
+        server.shutdownNow();
+        if (worker != null) {
+            worker.close();
+        }
+        if (reader != null) {
+            reader.join(5000);
+            assertFalse(reader.isAlive());
+        }
+    }
+
+    private Subscription startWorker(boolean recover) throws Exception {
+        DurableTaskGrpcWorkerBuilder builder = new DurableTaskGrpcWorkerBuilder().grpcChannel(channel);
+        if (recover) {
+            builder.setReconnectOnUnconfirmedAbandonment(true);
+        }
+        worker = builder.addEntity("counter", () -> op -> 1)
+                .addOrchestration(new TaskOrchestrationFactory() {
+                    @Override
+                    public String getName() { return "hello"; }
+                    @Override
+                    public TaskOrchestration create() { return ctx -> ctx.complete("done"); }
+                })
+                .addActivity(new TaskActivityFactory() {
+                    @Override
+                    public String getName() { return "echo"; }
+                    @Override
+                    public TaskActivity create() { return ctx -> "done"; }
+                }).build();
+        reader = new Thread(worker::startAndBlock);
+        reader.start();
+        return take(sidecar.subscriptions);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WorkItem.RequestCase.class, names = {"ACTIVITYREQUEST", "ORCHESTRATORREQUEST", "ENTITYREQUEST", "ENTITYREQUESTV2"})
+    void redeliversAfterDisconnectWithoutRestartingWorker(WorkItem.RequestCase type) throws Exception {
+        Subscription original = startWorker(true);
+        WorkItem.Builder delivery = WorkItem.newBuilder();
+        switch (type) {
+            case ACTIVITYREQUEST:
+                delivery.setActivityRequest(ActivityRequest.newBuilder().setName("echo"));
+                break;
+            case ORCHESTRATORREQUEST:
+                delivery.setOrchestratorRequest(OrchestratorRequest.newBuilder().setInstanceId("instance")
+                        .addNewEvents(HistoryEvent.newBuilder().setOrchestratorStarted(OrchestratorStartedEvent.getDefaultInstance()))
+                        .addNewEvents(HistoryEvent.newBuilder().setExecutionStarted(ExecutionStartedEvent.newBuilder()
+                                .setName("hello").setOrchestrationInstance(OrchestrationInstance.newBuilder().setInstanceId("instance")))));
+                break;
+            case ENTITYREQUEST:
+                delivery.setEntityRequest(EntityBatchRequest.newBuilder().setInstanceId("@counter@key"));
+                break;
+            case ENTITYREQUESTV2:
+                delivery.setEntityRequestV2(EntityRequest.newBuilder().setInstanceId("@counter@key"));
+                break;
+            default:
+                throw new AssertionError(type);
+        }
+        // Keep a different entity's completion RPC in flight while settlement fails.
+        original.send(entity("in-flight"));
+        StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
+        original.send(delivery.setCompletionToken("first").build());
+        assertEquals("first", take(sidecar.abandoned));
+        original.send(PING);
+        assertFalse(original.cancelled.await(100, MILLISECONDS));
+        Sidecar.reply(pending, CompleteTaskResponse.getDefaultInstance());
+
+        // Health pings can still arrive on a stream whose settlement RPCs are unavailable.
+        long deadline = System.nanoTime() + SECONDS.toNanos(5);
+        while (!original.cancelled.await(10, MILLISECONDS) && System.nanoTime() < deadline) {
+            original.send(PING);
+        }
+        assertEquals(0, original.cancelled.getCount(), "The backend must see cancellation, not just another poll");
+        Subscription replacement = take(sidecar.subscriptions);
+        replacement.send(delivery.setCompletionToken("redelivered").build());
+        assertEquals("redelivered", take(sidecar.completed));
+        if (type == WorkItem.RequestCase.ACTIVITYREQUEST) {
+            assertEquals("\"done\"", take(sidecar.activityResults));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Status.Code.class, names = {"OK", "NOT_FOUND", "UNAVAILABLE"})
+    void staysOnOriginalStreamAfterAbandonOrWithoutOptIn(Status.Code abandonStatus) throws Exception {
+        // UNAVAILABLE exercises the default generic backend; OK and NOT_FOUND exercise Scheduler semantics.
+        sidecar.abandonStatus = Status.fromCode(abandonStatus);
+        Subscription original = startWorker(abandonStatus != Status.Code.UNAVAILABLE);
+        // For OK and NOT_FOUND the inline handler must finish abandonment before reading unrelated work.
+        original.send(abandonStatus == Status.Code.UNAVAILABLE ? entity("first") : WorkItem.newBuilder()
+                .setCompletionToken("first").setActivityRequest(ActivityRequest.newBuilder().setName("echo")).build());
+        assertEquals("first", take(sidecar.abandoned));
+        original.send(entity("unrelated"));
+        assertEquals("unrelated", take(sidecar.completed));
+        assertEquals(1, original.cancelled.getCount());
+    }
+
+    @Test
+    void drainDeadlineCancelsEvenWhenReaderHasNotReturned() throws Exception {
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofMillis(100))) {
+            stream.open(TaskHubSidecarServiceGrpc.newBlockingStub(channel), GetWorkItemsRequest.getDefaultInstance());
+            Subscription subscription = take(sidecar.subscriptions);
+            stream.abandon("instance", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            assertTrue(subscription.cancelled.await(5, SECONDS));
+        }
+    }
+
+    @Test
+    void onlyConfirmedSettlementResetsBackoffAndDoesNotUndoRequestedReconnect() throws Exception {
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofSeconds(30))) {
+            Iterator<WorkItem> reads = stream.open(TaskHubSidecarServiceGrpc.newBlockingStub(channel),
+                    GetWorkItemsRequest.getDefaultInstance());
+            take(sidecar.subscriptions).send(PING);
+            assertEquals(PING, reads.next());
+            stream.abandon("lost", () -> { throw Status.NOT_FOUND.asRuntimeException(); });
+            stream.abandon("unconfirmed", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            assertEquals(8, stream.nextSettlementBackoffSeconds(4));
+            stream.abandon("confirmed", () -> {});
+            assertTrue(stream.isDraining());
+            assertEquals(1, stream.nextSettlementBackoffSeconds(4));
+        }
+    }
+
+    @Test
+    void lastFailureAllowsPendingReadToHandOffAnEntityBeforeDisconnect() throws Exception {
+        ExecutorService threads = Executors.newCachedThreadPool();
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofSeconds(30))) {
+            TaskHubSidecarServiceGrpc.TaskHubSidecarServiceBlockingStub client = TaskHubSidecarServiceGrpc.newBlockingStub(channel);
+            Iterator<WorkItem> reads = stream.open(client, GetWorkItemsRequest.getDefaultInstance());
+            Subscription subscription = take(sidecar.subscriptions);
+            Future<WorkItem> pending = threads.submit(reads::next);
+            // No other handler is registered when abandonment fails.
+            stream.abandon("original", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            subscription.send(entity("in-flight"));
+            WorkItem last = pending.get(5, SECONDS);
+            stream.submitEntity(threads, "last", () -> client.completeEntityTask(EntityBatchResult.newBuilder()
+                    .setCompletionToken(last.getCompletionToken()).build()), () -> fail("Unexpected abandonment"));
+            StreamObserver<CompleteTaskResponse> completion = take(sidecar.heldCompletions);
+            Future<?> drain = threads.submit(() -> {
+                stream.finishDispatching();
+                stream.close();
+                return null;
+            });
+            assertFalse(subscription.cancelled.await(100, MILLISECONDS));
+            Sidecar.reply(completion, CompleteTaskResponse.getDefaultInstance());
+            drain.get(5, SECONDS);
+            assertTrue(subscription.cancelled.await(5, SECONDS));
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void drainingDoesNotImposeAPhaserPartyLimitOnConcurrentDeliveries() throws Exception {
+        int deliveries = 65_535; // A Phaser also needs a party for the reader, and would reject the last delivery.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger completed = new AtomicInteger();
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofSeconds(30))) {
+            executor.submit(() -> { release.await(); return null; });
+            for (int i = 0; i < deliveries; i++) {
+                stream.submitEntity(executor, "entity", completed::incrementAndGet, () -> fail("Unexpected abandonment"));
+            }
+            stream.abandon("original", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            release.countDown();
+            stream.finishDispatching();
+            assertEquals(deliveries, completed.get());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private static WorkItem entity(String token) {
+        return WorkItem.newBuilder().setCompletionToken(token)
+                .setEntityRequest(EntityBatchRequest.newBuilder().setInstanceId("@counter@" + token)).build();
+    }
+
+    private static <T> T take(BlockingQueue<T> queue) throws InterruptedException {
+        T value = queue.poll(5, SECONDS);
+        assertNotNull(value, "Timed out waiting for the sidecar");
+        return value;
+    }
+
+    private static final class Subscription {
+        final CountDownLatch cancelled = new CountDownLatch(1);
+        final StreamObserver<WorkItem> observer;
+
+        Subscription(StreamObserver<WorkItem> observer) {
+            this.observer = observer;
+            ((ServerCallStreamObserver<WorkItem>) observer).setOnCancelHandler(cancelled::countDown);
+        }
+
+        void send(WorkItem workItem) {
+            observer.onNext(workItem);
+        }
+    }
+
+    private static final class Sidecar extends TaskHubSidecarServiceGrpc.TaskHubSidecarServiceImplBase {
+        final BlockingQueue<Subscription> subscriptions = new LinkedBlockingQueue<>();
+        final BlockingQueue<String> abandoned = new LinkedBlockingQueue<>();
+        final BlockingQueue<String> completed = new LinkedBlockingQueue<>();
+        final BlockingQueue<String> activityResults = new LinkedBlockingQueue<>();
+        final BlockingQueue<StreamObserver<CompleteTaskResponse>> heldCompletions = new LinkedBlockingQueue<>();
+        Status abandonStatus = Status.UNAVAILABLE;
+
+        @Override
+        public void getWorkItems(GetWorkItemsRequest request, StreamObserver<WorkItem> observer) {
+            subscriptions.add(new Subscription(observer));
+        }
+
+        @Override
+        public void completeActivityTask(ActivityResponse request, StreamObserver<CompleteTaskResponse> observer) {
+            if (!request.getCompletionToken().equals("first")) {
+                activityResults.add(request.getResult().getValue());
+            }
+            complete(request.getCompletionToken(), observer);
+        }
+
+        @Override
+        public void completeEntityTask(EntityBatchResult request, StreamObserver<CompleteTaskResponse> observer) {
+            complete(request.getCompletionToken(), observer);
+        }
+
+        @Override
+        public void completeOrchestratorTask(OrchestratorResponse request, StreamObserver<CompleteTaskResponse> observer) {
+            complete(request.getCompletionToken(), observer);
+        }
+
+        private void complete(String token, StreamObserver<CompleteTaskResponse> observer) {
+            if (token.equals("first")) {
+                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+            } else if (token.equals("in-flight")) {
+                heldCompletions.add(observer);
+            } else {
+                reply(observer, CompleteTaskResponse.getDefaultInstance());
+                completed.add(token);
+            }
+        }
+
+        @Override
+        public void abandonTaskActivityWorkItem(AbandonActivityTaskRequest request, StreamObserver<AbandonActivityTaskResponse> observer) {
+            abandon(request.getCompletionToken(), observer, AbandonActivityTaskResponse.getDefaultInstance());
+        }
+
+        @Override
+        public void abandonTaskEntityWorkItem(AbandonEntityTaskRequest request, StreamObserver<AbandonEntityTaskResponse> observer) {
+            abandon(request.getCompletionToken(), observer, AbandonEntityTaskResponse.getDefaultInstance());
+        }
+
+        @Override
+        public void abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest request, StreamObserver<AbandonOrchestrationTaskResponse> observer) {
+            abandon(request.getCompletionToken(), observer, AbandonOrchestrationTaskResponse.getDefaultInstance());
+        }
+
+        private <T> void abandon(String token, StreamObserver<T> observer, T response) {
+            if (abandonStatus.isOk()) {
+                reply(observer, response);
+            } else {
+                observer.onError(abandonStatus.asRuntimeException());
+            }
+            abandoned.add(token);
+        }
+
+        static <T> void reply(StreamObserver<T> observer, T response) {
+            observer.onNext(response);
+            observer.onCompleted();
+        }
+    }
+}
