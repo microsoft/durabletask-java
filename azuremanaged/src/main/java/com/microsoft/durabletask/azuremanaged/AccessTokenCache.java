@@ -6,9 +6,14 @@ package com.microsoft.durabletask.azuremanaged;
 import com.azure.core.credential.TokenCredential;
 import com.azure.core.credential.AccessToken;
 import com.azure.core.credential.TokenRequestContext;
+import io.grpc.Deadline;
+import io.grpc.Status;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Caches access tokens for Azure authentication.
@@ -18,7 +23,7 @@ public final class AccessTokenCache {
     private final TokenCredential credential;
     private final TokenRequestContext context;
     private final Duration margin;
-    private AccessToken cachedToken;
+    private volatile AccessToken cachedToken;
 
     /**
      * Creates a new instance of the AccessTokenCache.
@@ -39,13 +44,29 @@ public final class AccessTokenCache {
      * @return A valid access token.
      */
     public AccessToken getToken() {
-        OffsetDateTime nowWithMargin = OffsetDateTime.now().plus(margin);
+        return getToken(null);
+    }
 
-        if (cachedToken == null 
-            || cachedToken.getExpiresAt().isBefore(nowWithMargin)) {
-            this.cachedToken = credential.getToken(context).block();
+    AccessToken getToken(Deadline deadline) {
+        AccessToken token = this.cachedToken;
+        if (token != null && !token.getExpiresAt().isBefore(OffsetDateTime.now().plus(margin))) {
+            return token;
         }
 
-        return cachedToken;
+        if (deadline == null) {
+            token = credential.getToken(context).block();
+        } else {
+            // A custom credential can block before even returning its publisher.
+            Mono<AccessToken> refresh = Mono.defer(() -> credential.getToken(context))
+                    .subscribeOn(Schedulers.boundedElastic());
+            long remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS);
+            Status timeout = Status.DEADLINE_EXCEEDED.withDescription("Timed out acquiring the Scheduler access token");
+            if (remaining <= 0) {
+                throw timeout.asRuntimeException();
+            }
+            token = refresh.timeout(Duration.ofNanos(remaining), Mono.error(timeout.asRuntimeException())).block();
+        }
+        this.cachedToken = token;
+        return token;
     }
 } 

@@ -127,14 +127,19 @@ leaves the stream open. DTS rejects stale completion tokens with `NOT_FOUND` aft
 redelivery, but `NOT_FOUND` on abandonment is not proof of lost ownership: a missing
 hub or masked authorization denial can return it before DTS handles the token.
 With recovery enabled, each abandonment RPC has a five-second
-deadline. If it expires, the outcome is unknown and the worker starts draining.
+deadline, including the Scheduler credential lookup. Worker token refreshes wait
+at most 30 seconds, or less if the RPC or its gRPC context has an earlier deadline;
+this is not a deadline on the work-item stream. If abandonment times out, the
+outcome is unknown and the worker starts draining.
 The first unconfirmed abandonment starts one 30-second drain. The worker stops
 polling for new items, but handles a delivery returned by a read already in progress.
 Later failures and health pings do not extend the drain. Java does not set a
 heartbeat-expiry timer or a deadline on `GetWorkItems`. A transport failure can
 still end that RPC; it does not shorten a drain already in progress on this worker.
-Explicit worker shutdown cancels the recovery-enabled stream
-without waiting for the drain deadline or closing a caller-owned channel.
+Explicit worker shutdown stops accepting deliveries immediately. It interrupts an
+active recovery drain; on healthy recovery-enabled streams it gives accepted work
+the existing shared ten-second shutdown grace period to settle before disconnecting.
+A caller-owned channel is never closed by the worker.
 
 Drain expiry cancels the stream, not the handlers. An activity or orchestration
 running on the polling thread must return before **this worker** can reconnect,

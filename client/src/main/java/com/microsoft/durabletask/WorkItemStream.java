@@ -14,6 +14,7 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -28,6 +29,9 @@ final class WorkItemStream implements AutoCloseable {
     private final AtomicInteger settlementBackoffSeconds;
     private volatile int reconnectWindowSeconds;
     private boolean acceptingRecovery = true;
+    private volatile boolean stopping;
+    private volatile boolean dispatching;
+    private boolean readerReleased;
     private Timer deadline;
 
     WorkItemStream(AtomicInteger settlementBackoffSeconds, Duration drainTimeout) {
@@ -55,6 +59,22 @@ final class WorkItemStream implements AutoCloseable {
 
     boolean isDraining() {
         return this.readContext != null && this.reconnectWindowSeconds != 0;
+    }
+
+    boolean canReadNext() {
+        if (this.readContext == null) {
+            return true;
+        }
+        this.dispatching = false;
+        return !this.stopping && !isDraining();
+    }
+
+    boolean acceptDelivery() {
+        if (this.readContext == null) {
+            return true;
+        }
+        this.dispatching = true;
+        return !this.stopping; // A settlement drain, unlike shutdown, still accepts a pending read.
     }
 
     int getReconnectWindowSeconds() {
@@ -123,6 +143,22 @@ final class WorkItemStream implements AutoCloseable {
                 drained.countDown();
             }
         }, this.drainTimeout.toMillis());
+        logger.info("Draining the work-item stream after unconfirmed abandonment.");
+    }
+
+    synchronized void stopAccepting() {
+        this.stopping = true;
+        this.acceptingRecovery = false;
+        if (isDraining()) {
+            close();
+        } else if (!this.dispatching) {
+            // A blocked read cannot dispatch once stopping is set. Only accepted work needs grace.
+            releaseReader();
+        }
+    }
+
+    void awaitShutdownGrace(long deadlineNanos) throws InterruptedException {
+        this.drained.await(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
     }
 
     void finishDispatching() throws InterruptedException {
@@ -132,10 +168,18 @@ final class WorkItemStream implements AutoCloseable {
         synchronized (this) {
             // If the transport ended first, a late failure must not initiate recovery for it.
             this.acceptingRecovery = false;
+            releaseReader();
         }
-        finishDelivery();
-        if (isDraining()) {
+        if (isDraining() || this.stopping) {
             this.drained.await();
+        }
+    }
+
+    // Called with this stream's monitor held.
+    private void releaseReader() {
+        if (!this.readerReleased) {
+            this.readerReleased = true;
+            finishDelivery();
         }
     }
 

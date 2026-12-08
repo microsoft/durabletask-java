@@ -29,6 +29,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -209,13 +212,47 @@ class WorkItemStreamRecoveryTest {
     }
 
     @Test
+    void healthyShutdownLetsAnAcceptedEntitySettleButRefusesNewDeliveries() throws Exception {
+        Subscription original = startWorker(true);
+        original.send(entity("in-flight"));
+        StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
+        Thread close = new Thread(worker::close);
+        close.start();
+        try {
+            long limit = System.nanoTime() + SECONDS.toNanos(5);
+            while (close.getState() != Thread.State.TIMED_WAITING && close.isAlive() && System.nanoTime() < limit) {
+                MILLISECONDS.sleep(1);
+            }
+            assertEquals(Thread.State.TIMED_WAITING, close.getState(), "Worker should be in shutdown grace");
+            original.send(entity("must-not-run"));
+            assertFalse(original.cancelled.await(100, MILLISECONDS));
+        } finally {
+            Sidecar.reply(pending, CompleteTaskResponse.getDefaultInstance());
+            close.join(5000);
+        }
+        assertFalse(close.isAlive());
+        assertTrue(original.cancelled.await(5, SECONDS));
+        reader.join(5000);
+        assertFalse(reader.isAlive());
+        assertTrue(sidecar.completed.isEmpty());
+        assertFalse(channel.isShutdown());
+    }
+
+    @Test
     void workerShutdownEndsDrainWithoutClosingTheSharedChannel() throws Exception {
+        try (DrainStarted drain = new DrainStarted()) {
+            workerShutdownEndsDrain(drain);
+        }
+    }
+
+    private void workerShutdownEndsDrain(DrainStarted drain) throws Exception {
         Subscription original = startWorker(true);
         original.send(entity("in-flight"));
         StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
         original.send(WorkItem.newBuilder().setCompletionToken("first")
                 .setActivityRequest(ActivityRequest.newBuilder().setName("echo")).build());
         assertEquals("first", take(sidecar.abandoned));
+        assertTrue(drain.started.await(5, SECONDS));
 
         ExecutorService threads = Executors.newSingleThreadExecutor();
         try {
@@ -307,31 +344,36 @@ class WorkItemStreamRecoveryTest {
 
     @Test
     void lastFailureAllowsPendingReadToHandOffAnEntityBeforeDisconnect() throws Exception {
-        ExecutorService threads = Executors.newCachedThreadPool();
-        try (WorkItemStream stream = new WorkItemStream(new AtomicInteger(), Duration.ofSeconds(30))) {
-            TaskHubSidecarServiceGrpc.TaskHubSidecarServiceBlockingStub client = TaskHubSidecarServiceGrpc.newBlockingStub(channel);
-            Iterator<WorkItem> reads = stream.open(client, GetWorkItemsRequest.getDefaultInstance());
-            Subscription subscription = take(sidecar.subscriptions);
-            Future<WorkItem> pending = threads.submit(reads::next);
-            // No other handler is registered when abandonment fails.
-            stream.abandon("original", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
-            subscription.send(entity("in-flight"));
-            WorkItem last = pending.get(5, SECONDS);
-            stream.submitEntity(threads, "last", () -> client.completeEntityTask(EntityBatchResult.newBuilder()
-                    .setCompletionToken(last.getCompletionToken()).build()), () -> fail("Unexpected abandonment"));
-            StreamObserver<CompleteTaskResponse> completion = take(sidecar.heldCompletions);
-            Future<?> drain = threads.submit(() -> {
-                stream.finishDispatching();
-                stream.close();
-                return null;
-            });
-            assertFalse(subscription.cancelled.await(100, MILLISECONDS));
-            Sidecar.reply(completion, CompleteTaskResponse.getDefaultInstance());
-            drain.get(5, SECONDS);
-            assertTrue(subscription.cancelled.await(5, SECONDS));
-        } finally {
-            threads.shutdownNow();
+        try (DrainStarted drain = new DrainStarted()) {
+            Subscription original = startWorker(true);
+            original.send(entity("in-flight"));
+            StreamObserver<CompleteTaskResponse> first = take(sidecar.heldCompletions);
+            // Nothing can complete this read until the sidecar sends the next delivery.
+            long limit = System.nanoTime() + SECONDS.toNanos(5);
+            while (!inGrpcRead(reader) && System.nanoTime() < limit) {
+                MILLISECONDS.sleep(1);
+            }
+            assertTrue(inGrpcRead(reader), "startAndBlock must already be inside the read");
+            first.onError(Status.UNAVAILABLE.asRuntimeException());
+            assertEquals("in-flight", take(sidecar.abandoned));
+            assertTrue(drain.started.await(5, SECONDS));
+            original.send(entity("pending-read"));
+            StreamObserver<CompleteTaskResponse> last = take(sidecar.heldCompletions);
+            assertFalse(original.cancelled.await(100, MILLISECONDS));
+            Sidecar.reply(last, CompleteTaskResponse.getDefaultInstance());
+            assertTrue(original.cancelled.await(5, SECONDS));
+            take(sidecar.subscriptions).send(entity("after-reconnect"));
+            assertEquals("after-reconnect", take(sidecar.completed));
         }
+    }
+
+    private static boolean inGrpcRead(Thread thread) {
+        for (StackTraceElement frame : thread.getStackTrace()) {
+            if (frame.getClassName().startsWith("io.grpc.") && frame.getMethodName().equals("hasNext")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Test
@@ -364,6 +406,20 @@ class WorkItemStreamRecoveryTest {
         T value = queue.poll(5, SECONDS);
         assertNotNull(value, "Timed out waiting for the sidecar");
         return value;
+    }
+
+    private static final class DrainStarted extends Handler implements AutoCloseable {
+        final CountDownLatch started = new CountDownLatch(1);
+        final Logger logger = Logger.getLogger(DurableTaskGrpcWorker.class.getPackage().getName());
+
+        DrainStarted() { logger.addHandler(this); }
+        @Override public void publish(LogRecord record) {
+            if ("Draining the work-item stream after unconfirmed abandonment.".equals(record.getMessage())) {
+                started.countDown();
+            }
+        }
+        @Override public void close() { logger.removeHandler(this); }
+        @Override public void flush() {}
     }
 
     private static final class Subscription {
@@ -420,7 +476,7 @@ class WorkItemStreamRecoveryTest {
         private void complete(String token, StreamObserver<CompleteTaskResponse> observer) {
             if (token.equals("first")) {
                 observer.onError(Status.UNAVAILABLE.asRuntimeException());
-            } else if (token.equals("in-flight")) {
+            } else if (token.equals("in-flight") || token.equals("pending-read")) {
                 heldCompletions.add(observer);
             } else {
                 reply(observer, CompleteTaskResponse.getDefaultInstance());

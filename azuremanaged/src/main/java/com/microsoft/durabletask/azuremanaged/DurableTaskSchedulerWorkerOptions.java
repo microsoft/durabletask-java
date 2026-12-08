@@ -7,6 +7,8 @@ import com.azure.core.credential.TokenCredential;
 import com.azure.core.credential.TokenRequestContext;
 import io.grpc.Channel;
 import io.grpc.ChannelCredentials;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Grpc;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.TlsChannelCredentials;
@@ -18,6 +20,7 @@ import io.grpc.CallOptions;
 import io.grpc.ForwardingClientCall;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.Objects;
 import java.net.URL;
 import java.net.MalformedURLException;
@@ -26,6 +29,7 @@ import java.net.MalformedURLException;
  * Options for configuring the Durable Task Scheduler worker.
  */
 public class DurableTaskSchedulerWorkerOptions {
+    private static final int TOKEN_REFRESH_TIMEOUT_SECONDS = 30;
     private String endpointAddress = "";
     private String taskHubName = "";
 
@@ -254,7 +258,15 @@ public class DurableTaskSchedulerWorkerOptions {
                         
                         // Add authorization token if credentials are configured
                         if (finalTokenCache != null) {
-                            String token = finalTokenCache.getToken().getToken();
+                            Deadline refreshDeadline = Deadline.after(TOKEN_REFRESH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                            if (callOptions.getDeadline() != null) {
+                                refreshDeadline = refreshDeadline.minimum(callOptions.getDeadline());
+                            }
+                            Deadline contextDeadline = Context.current().getDeadline();
+                            if (contextDeadline != null) {
+                                refreshDeadline = refreshDeadline.minimum(contextDeadline);
+                            }
+                            String token = finalTokenCache.getToken(refreshDeadline).getToken();
                             headers.put(
                                 Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER),
                                 "Bearer " + token

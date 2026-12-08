@@ -161,20 +161,27 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
     }
 
     /**
-     * Stops the work-item executor, cancels recovery-enabled work-item streams and closes the
-     * internally managed channel, if any. A caller-provided channel is not closed.
+     * Stops accepting deliveries on recovery-enabled streams. Healthy streams stay open for
+     * accepted work during the shared ten-second shutdown grace period; a stream already in
+     * recovery is cancelled immediately. A caller-provided channel is not closed.
      */
     public void close() {
-        this.workItemExecutor.shutdown();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         this.shutdown.countDown();
-        this.recoverableStreams.forEach(WorkItemStream::close);
+        this.recoverableStreams.forEach(WorkItemStream::stopAccepting);
         try {
-            if (!this.workItemExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+            for (WorkItemStream stream : this.recoverableStreams) {
+                stream.awaitShutdownGrace(deadlineNanos);
+            }
+            this.workItemExecutor.shutdown();
+            if (!this.workItemExecutor.awaitTermination(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS)) {
                 this.workItemExecutor.shutdownNow();
             }
         } catch (InterruptedException e) {
             this.workItemExecutor.shutdownNow();
             Thread.currentThread().interrupt();
+        } finally {
+            this.recoverableStreams.forEach(WorkItemStream::close);
         }
 
         if (this.managedSidecarChannel != null) {
@@ -221,21 +228,21 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                 logger);
 
         AtomicInteger settlementBackoffSeconds = this.reconnectOnUnconfirmedAbandonment ? new AtomicInteger() : null;
-        while (!Thread.currentThread().isInterrupted() && !this.workItemExecutor.isShutdown()) {
+        while (!Thread.currentThread().isInterrupted() && this.shutdown.getCount() != 0) {
             long retryDelayMillis = 0;
             WorkItemStream stream = new WorkItemStream(settlementBackoffSeconds, Duration.ofSeconds(30));
             try {
                 if (this.reconnectOnUnconfirmedAbandonment) {
                     this.recoverableStreams.add(stream);
                     // Register before checking shutdown so close() cannot miss a new stream.
-                    if (this.workItemExecutor.isShutdown()) {
+                    if (this.shutdown.getCount() == 0) {
                         return;
                     }
                 }
                 Iterator<WorkItem> workItemStream = stream.open(this.sidecarClient, this.getWorkItemsRequest);
-                while (!stream.isDraining() && workItemStream.hasNext()) {
+                while (stream.canReadNext() && workItemStream.hasNext()) {
                     WorkItem workItem = workItemStream.next();
-                    if (this.reconnectOnUnconfirmedAbandonment && this.workItemExecutor.isShutdown()) {
+                    if (!stream.acceptDelivery()) {
                         return;
                     }
                     RequestCase requestType = workItem.getRequestCase();
@@ -590,7 +597,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                 }
             }
 
-            if (Thread.currentThread().isInterrupted() || this.workItemExecutor.isShutdown()) {
+            if (Thread.currentThread().isInterrupted() || this.shutdown.getCount() == 0) {
                 return;
             }
             if (stream.isDraining()) {
