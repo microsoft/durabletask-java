@@ -43,6 +43,9 @@ import java.util.List;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -148,6 +151,31 @@ class AudienceTransportTest {
             assertEquals(0, entered.getCount(), "The credential must have been invoked");
         } finally {
             release.countDown();
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void workerShutdownCancelsCredentialRefreshWhileOpeningWorkItemStream() throws Exception {
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        ManagedChannel channel = (ManagedChannel) new DurableTaskSchedulerWorkerOptions()
+                .setEndpointAddress("http://127.0.0.1:1").setTaskHubName("test-hub")
+                .setCredential(context -> Mono.<AccessToken>create(sink -> {
+                    sink.onCancel(cancelled::countDown);
+                    subscribed.countDown();
+                })).createGrpcChannel();
+        ExecutorService polling = Executors.newSingleThreadExecutor();
+        try (DurableTaskGrpcWorker worker = new DurableTaskGrpcWorkerBuilder()
+                .grpcChannel(channel).setReconnectOnUnconfirmedAbandonment(true).build()) {
+            Future<?> reader = polling.submit(worker::startAndBlock);
+            assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+            worker.close();
+            reader.get(5, TimeUnit.SECONDS);
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            assertFalse(channel.isShutdown(), "Cancelling the read must not close the caller's channel");
+        } finally {
+            polling.shutdownNow();
             channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
     }

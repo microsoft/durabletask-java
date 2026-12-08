@@ -6,6 +6,8 @@ package com.microsoft.durabletask.azuremanaged;
 import com.azure.core.credential.TokenCredential;
 import com.azure.core.credential.AccessToken;
 import com.azure.core.credential.TokenRequestContext;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import reactor.core.publisher.Mono;
@@ -64,7 +66,15 @@ public final class AccessTokenCache {
             if (remaining <= 0) {
                 throw timeout.asRuntimeException();
             }
-            token = refresh.timeout(Duration.ofNanos(remaining), Mono.error(timeout.asRuntimeException())).block();
+            Context rpcContext = Context.current();
+            Mono<AccessToken> cancellation = Mono.create(sink -> {
+                Context.CancellationListener listener = ctx ->
+                        sink.error(Contexts.statusFromCancelled(ctx).asRuntimeException());
+                rpcContext.addListener(listener, Runnable::run);
+                sink.onDispose(() -> rpcContext.removeListener(listener));
+            });
+            token = Mono.firstWithSignal(cancellation, refresh)
+                    .timeout(Duration.ofNanos(remaining), Mono.error(timeout.asRuntimeException())).block();
         }
         this.cachedToken = token;
         return token;

@@ -128,8 +128,9 @@ redelivery, but `NOT_FOUND` on abandonment is not proof of lost ownership: a mis
 hub or masked authorization denial can return it before DTS handles the token.
 With recovery enabled, each abandonment RPC has a five-second
 deadline, including the Scheduler credential lookup. Worker token refreshes wait
-at most 30 seconds, or less if the RPC or its gRPC context has an earlier deadline;
-this is not a deadline on the work-item stream. If abandonment times out, the
+at most 30 seconds, or less if the RPC or its gRPC context has an earlier deadline.
+Cancelling the stream also cancels a pending credential refresh for that read.
+The refresh timeout is not a deadline on the work-item stream. If abandonment times out, the
 outcome is unknown and the worker starts draining.
 The first unconfirmed abandonment starts one 30-second drain. The worker stops
 polling for new items, but handles a delivery returned by a read already in progress.
