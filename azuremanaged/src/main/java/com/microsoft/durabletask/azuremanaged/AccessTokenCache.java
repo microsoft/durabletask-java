@@ -58,9 +58,10 @@ public final class AccessTokenCache {
         if (deadline == null) {
             token = credential.getToken(context).block();
         } else {
-            // A custom credential can block before even returning its publisher.
+            // Both starting a custom credential and cancelling its subscription can run blocking code.
             Mono<AccessToken> refresh = Mono.defer(() -> credential.getToken(context))
-                    .subscribeOn(Schedulers.boundedElastic());
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .cancelOn(Schedulers.boundedElastic());
             long remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS);
             Status timeout = Status.DEADLINE_EXCEEDED.withDescription("Timed out acquiring the Scheduler access token");
             if (remaining <= 0) {
