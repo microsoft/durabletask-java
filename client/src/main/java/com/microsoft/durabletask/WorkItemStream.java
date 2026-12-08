@@ -28,7 +28,7 @@ final class WorkItemStream implements AutoCloseable {
     private final CountDownLatch drained;
     private volatile boolean draining;
     private volatile boolean settled;
-    private boolean closed;
+    private boolean acceptingRecovery = true;
     private Timer deadline;
 
     WorkItemStream(boolean enableRecovery, Duration drainTimeout) {
@@ -111,7 +111,7 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     private synchronized void requestReconnect() {
-        if (this.draining || this.closed) {
+        if (this.draining || !this.acceptingRecovery) {
             return;
         }
         this.draining = true;
@@ -129,6 +129,13 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     void finishDispatching() throws InterruptedException {
+        if (this.readContext == null) {
+            return;
+        }
+        synchronized (this) {
+            // If the transport ended first, a late failure must not initiate recovery for it.
+            this.acceptingRecovery = false;
+        }
         finishDelivery();
         if (isDraining()) {
             this.drained.await();
@@ -149,12 +156,13 @@ final class WorkItemStream implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        this.closed = true;
+        this.acceptingRecovery = false;
         if (this.deadline != null) {
             this.deadline.cancel();
         }
         if (this.readContext != null) {
             this.readContext.cancel(null);
+            this.drained.countDown();
         }
     }
 }

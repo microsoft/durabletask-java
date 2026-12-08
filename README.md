@@ -126,9 +126,21 @@ work-item stream if abandonment cannot be confirmed. A confirmed abandonment
 or a `NOT_FOUND` response (the worker no longer owns the delivery) leaves the
 stream open. With recovery enabled, each abandonment RPC has a five-second
 deadline. If it expires, the outcome is unknown and the worker starts draining.
-The worker allows up to 30 seconds for the current read and other
-handlers to finish before cancelling the stream, not the handlers. An activity
-still running at that point can overlap redelivery; keep side effects idempotent.
+The first unconfirmed abandonment starts one 30-second drain. The worker stops
+polling for new items, but handles a delivery returned by a read already in progress.
+Later failures and health pings do not extend the drain. Java does not set a
+heartbeat-expiry timer or a deadline on `GetWorkItems`. A transport failure can
+still end that RPC; it does not shorten a drain already in progress on this worker.
+Explicit worker shutdown cancels the recovery-enabled stream
+without waiting for the drain deadline or closing a caller-owned channel.
+
+Drain expiry cancels the stream, not the handlers. An activity or orchestration
+running on the polling thread must return before **this worker** can reconnect,
+but another worker can already receive the redelivery. Entity handlers can
+outlive their stream on the shared executor: the replacement stream advertises
+the same configured entity concurrency, without subtracting those handlers.
+If the executor is saturated, an entity runs on the polling thread and delays
+further polling. Keep external side effects idempotent in either case.
 To disable recovery on an upgraded worker, call `setReconnectOnUnconfirmedAbandonment(false)`
 **after** configuring the Scheduler builder.
 

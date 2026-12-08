@@ -7,6 +7,7 @@ import com.microsoft.durabletask.implementation.protobuf.TaskHubSidecarServiceGr
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -25,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -162,12 +164,79 @@ class WorkItemStreamRecoveryTest {
     }
 
     @Test
-    void drainDeadlineCancelsEvenWhenReaderHasNotReturned() throws Exception {
-        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofMillis(100))) {
+    void workerShutdownEndsDrainWithoutClosingTheSharedChannel() throws Exception {
+        Subscription original = startWorker(true);
+        original.send(entity("in-flight"));
+        StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
+        original.send(WorkItem.newBuilder().setCompletionToken("first")
+                .setActivityRequest(ActivityRequest.newBuilder().setName("echo")).build());
+        assertEquals("first", take(sidecar.abandoned));
+
+        ExecutorService threads = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> stop = threads.submit(worker::close);
+            assertTrue(original.cancelled.await(5, SECONDS), "Shutdown must not wait for the drain deadline");
+            reader.join(5000);
+            assertFalse(reader.isAlive(), "Shutdown must wake the drain even while an entity is settling");
+            assertFalse(channel.isShutdown());
+            assertTrue(sidecar.subscriptions.isEmpty(), "Shutdown must not start a replacement stream");
+            Sidecar.reply(pending, CompleteTaskResponse.getDefaultInstance());
+            stop.get(5, SECONDS);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void transportEndsFirstAndLateSettlementFailureDoesNotCloseReplacement() throws Exception {
+        Subscription original = startWorker(true);
+        original.send(entity("in-flight"));
+        StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
+        original.observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+        Subscription replacement = sidecar.subscriptions.poll(15, SECONDS);
+        assertNotNull(replacement);
+        pending.onError(Status.UNAVAILABLE.asRuntimeException());
+        assertEquals("in-flight", take(sidecar.abandoned));
+        replacement.send(PING);
+        replacement.send(entity("unrelated"));
+        assertEquals("unrelated", take(sidecar.completed));
+        assertEquals(1, replacement.cancelled.getCount());
+    }
+
+    @Test
+    void transportDeadlineDuringDrainDoesNotEndTheLocalWaitForHandlers() throws Exception {
+        ExecutorService threads = Executors.newCachedThreadPool();
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofSeconds(30))) {
+            TaskHubSidecarServiceGrpc.TaskHubSidecarServiceBlockingStub client = TaskHubSidecarServiceGrpc.newBlockingStub(channel);
+            Iterator<WorkItem> reads = stream.open(client, GetWorkItemsRequest.getDefaultInstance());
+            Subscription sub = take(sidecar.subscriptions);
+            stream.submitEntity(threads, "held", () -> client.completeEntityTask(EntityBatchResult.newBuilder()
+                    .setCompletionToken("in-flight").build()), () -> fail("Unexpected abandonment"));
+            StreamObserver<CompleteTaskResponse> pending = take(sidecar.heldCompletions);
+            stream.abandon("first", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            sub.observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+            assertEquals(Status.Code.DEADLINE_EXCEEDED,
+                    assertThrows(StatusRuntimeException.class, reads::hasNext).getStatus().getCode());
+            Future<?> drain = threads.submit(() -> { stream.finishDispatching(); return null; });
+            assertThrows(TimeoutException.class, () -> drain.get(100, MILLISECONDS));
+            Sidecar.reply(pending, CompleteTaskResponse.getDefaultInstance());
+            drain.get(5, SECONDS);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void additionalFailuresDoNotExtendTheDeadlineWhileTheReaderIsPending() throws Exception {
+        try (WorkItemStream stream = new WorkItemStream(true, Duration.ofMillis(250))) {
             stream.open(TaskHubSidecarServiceGrpc.newBlockingStub(channel), GetWorkItemsRequest.getDefaultInstance());
             Subscription subscription = take(sidecar.subscriptions);
             stream.abandon("instance", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
-            assertTrue(subscription.cancelled.await(5, SECONDS));
+            long limit = System.nanoTime() + SECONDS.toNanos(3);
+            while (!subscription.cancelled.await(50, MILLISECONDS) && System.nanoTime() < limit) {
+                stream.abandon("another", () -> { throw Status.UNAVAILABLE.asRuntimeException(); });
+            }
+            assertEquals(0, subscription.cancelled.getCount());
         }
     }
 

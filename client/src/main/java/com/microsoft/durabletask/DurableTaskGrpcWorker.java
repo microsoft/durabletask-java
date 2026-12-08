@@ -25,6 +25,8 @@ import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadLocalRandom;
@@ -59,6 +61,8 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
     private final ExceptionPropertiesProvider exceptionPropertiesProvider;
     private final int maxConcurrentEntityWorkItems;
     private final ExecutorService workItemExecutor;
+    private final Set<WorkItemStream> recoverableStreams = new CopyOnWriteArraySet<>();
+    private final CountDownLatch shutdown = new CountDownLatch(1);
 
     private final WorkItemFilter workItemFilter;
     private final GetWorkItemsRequest getWorkItemsRequest;
@@ -157,13 +161,13 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
     }
 
     /**
-     * Closes the internally managed gRPC channel, if one exists.
-     * <p>
-     * This method is a no-op if this client object was created using a builder with a gRPC channel object explicitly
-     * configured.
+     * Stops the work-item executor, cancels recovery-enabled work-item streams and closes the
+     * internally managed channel, if any. A caller-provided channel is not closed.
      */
     public void close() {
         this.workItemExecutor.shutdown();
+        this.shutdown.countDown();
+        this.recoverableStreams.forEach(WorkItemStream::close);
         try {
             if (!this.workItemExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 this.workItemExecutor.shutdownNow();
@@ -221,9 +225,19 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
             long retryDelayMillis = 0;
             WorkItemStream stream = new WorkItemStream(this.reconnectOnUnconfirmedAbandonment, Duration.ofSeconds(30));
             try {
+                if (this.reconnectOnUnconfirmedAbandonment) {
+                    this.recoverableStreams.add(stream);
+                    // Register before checking shutdown so close() cannot miss a new stream.
+                    if (this.workItemExecutor.isShutdown()) {
+                        return;
+                    }
+                }
                 Iterator<WorkItem> workItemStream = stream.open(this.sidecarClient, this.getWorkItemsRequest);
                 while (!stream.isDraining() && workItemStream.hasNext()) {
                     WorkItem workItem = workItemStream.next();
+                    if (this.reconnectOnUnconfirmedAbandonment && this.workItemExecutor.isShutdown()) {
+                        return;
+                    }
                     RequestCase requestType = workItem.getRequestCase();
                     if (requestType == RequestCase.ORCHESTRATORREQUEST) {
                         OrchestratorRequest orchestratorRequest = workItem.getOrchestratorRequest();
@@ -552,10 +566,6 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                         logger.log(Level.WARNING, "Received and dropped an unknown '{0}' work-item from the sidecar.", requestType);
                     }
                 }
-                stream.finishDispatching();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
             } catch (StatusRuntimeException e) {
                 if (e.getStatus().getCode() == Status.Code.UNAVAILABLE) {
                     logger.log(Level.INFO, "The sidecar at address {0} is unavailable. Will continue retrying.", this.getSidecarAddress());
@@ -567,9 +577,22 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
 
                 retryDelayMillis = 5000;
             } finally {
-                stream.close();
+                try {
+                    // Even if a pending read failed, honor a drain that already owns this stream.
+                    stream.finishDispatching();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    stream.close();
+                    if (this.reconnectOnUnconfirmedAbandonment) {
+                        this.recoverableStreams.remove(stream);
+                    }
+                }
             }
 
+            if (Thread.currentThread().isInterrupted() || this.workItemExecutor.isShutdown()) {
+                return;
+            }
             settlementBackoffSeconds = stream.nextSettlementBackoffSeconds(settlementBackoffSeconds);
             if (stream.isDraining()) {
                 // Spread a fleet's reconnects across the upper half of the backoff window.
@@ -578,7 +601,9 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                 logger.log(Level.INFO, "Reconnecting after unconfirmed abandonment in {0} ms.", retryDelayMillis);
             }
             try {
-                TimeUnit.MILLISECONDS.sleep(retryDelayMillis);
+                if (retryDelayMillis > 0 && this.shutdown.await(retryDelayMillis, TimeUnit.MILLISECONDS)) {
+                    return;
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
