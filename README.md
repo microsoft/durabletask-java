@@ -122,9 +122,11 @@ or the corresponding `DurableTaskSchedulerClientExtensions` and
 ### Worker recovery and rolling upgrades
 
 Workers configured with `DurableTaskSchedulerWorkerExtensions` reconnect their
-work-item stream if abandonment cannot be confirmed. A confirmed abandonment
-or a `NOT_FOUND` response (the worker no longer owns the delivery) leaves the
-stream open. With recovery enabled, each abandonment RPC has a five-second
+work-item stream if abandonment cannot be confirmed. A successful abandonment RPC
+leaves the stream open. DTS rejects stale completion tokens with `NOT_FOUND` after
+redelivery, but `NOT_FOUND` on abandonment is not proof of lost ownership: a missing
+hub or masked authorization denial can return it before DTS handles the token.
+With recovery enabled, each abandonment RPC has a five-second
 deadline. If it expires, the outcome is unknown and the worker starts draining.
 The first unconfirmed abandonment starts one 30-second drain. The worker stops
 polling for new items, but handles a delivery returned by a read already in progress.
@@ -140,7 +142,19 @@ but another worker can already receive the redelivery. Entity handlers can
 outlive their stream on the shared executor: the replacement stream advertises
 the same configured entity concurrency, without subtracting those handlers.
 If the executor is saturated, an entity runs on the polling thread and delays
-further polling. Keep external side effects idempotent in either case.
+further polling.
+
+An activity can also run again **after its code succeeded** if the backend did
+not accept its result. For example, an oversized activity result can repeatedly
+fail completion with `RESOURCE_EXHAUSTED`. Java checks individual orchestrator
+actions before sending them; it does not apply that size check to activity results.
+A confirmed abandonment allows redelivery without a reconnect. If abandonment
+cannot be confirmed, the worker backs off and reconnects. Neither path limits
+how many times the backend may redeliver the work or fixes a deterministic failure.
+Use a stable operation ID to deduplicate external side effects across deliveries.
+If the same result keeps failing, reduce its size or return a reference to stored
+data. `RESOURCE_EXHAUSTED` alone does not establish that the failure is permanent.
+
 To disable recovery on an upgraded worker, call `setReconnectOnUnconfirmedAbandonment(false)`
 **after** configuring the Scheduler builder.
 

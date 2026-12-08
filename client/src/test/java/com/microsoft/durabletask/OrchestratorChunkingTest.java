@@ -625,7 +625,7 @@ public class OrchestratorChunkingTest {
         Method method = DurableTaskGrpcWorker.class.getDeclaredMethod(
                 "completeOrchestratorTaskOrAbandon", WorkItemStream.class, OrchestratorResponse.class);
         method.setAccessible(true);
-        try (WorkItemStream stream = new WorkItemStream(false, java.time.Duration.ofSeconds(30))) {
+        try (WorkItemStream stream = new WorkItemStream(null, java.time.Duration.ofSeconds(30))) {
             method.invoke(worker, stream, OrchestratorResponse.newBuilder()
                     .setInstanceId("completion-instance").setCompletionToken("completion-token").build());
         }

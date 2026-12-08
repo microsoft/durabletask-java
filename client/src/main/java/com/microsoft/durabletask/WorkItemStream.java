@@ -6,7 +6,6 @@ import com.microsoft.durabletask.implementation.protobuf.OrchestratorService.Get
 import com.microsoft.durabletask.implementation.protobuf.OrchestratorService.WorkItem;
 import com.microsoft.durabletask.implementation.protobuf.TaskHubSidecarServiceGrpc.TaskHubSidecarServiceBlockingStub;
 import io.grpc.Context;
-import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
 import java.time.Duration;
@@ -26,12 +25,14 @@ final class WorkItemStream implements AutoCloseable {
     private final Duration drainTimeout;
     private final AtomicInteger pending;
     private final CountDownLatch drained;
-    private volatile boolean draining;
-    private volatile boolean settled;
+    private final AtomicInteger settlementBackoffSeconds;
+    private volatile int reconnectWindowSeconds;
     private boolean acceptingRecovery = true;
     private Timer deadline;
 
-    WorkItemStream(boolean enableRecovery, Duration drainTimeout) {
+    WorkItemStream(AtomicInteger settlementBackoffSeconds, Duration drainTimeout) {
+        this.settlementBackoffSeconds = settlementBackoffSeconds;
+        boolean enableRecovery = settlementBackoffSeconds != null;
         this.readContext = enableRecovery ? Context.current().withCancellation() : null;
         this.drainTimeout = drainTimeout;
         // Count the reader until it hands off its last delivery. Disabled workers need no accounting.
@@ -53,13 +54,11 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     boolean isDraining() {
-        return this.readContext != null && this.draining;
+        return this.readContext != null && this.reconnectWindowSeconds != 0;
     }
 
-    long nextSettlementBackoffSeconds(long previous) {
-        // A ping proves that the read path works, not that deliveries can be settled.
-        long backoff = this.settled ? 0 : previous;
-        return this.draining ? Math.max(1, Math.min(30, 2 * backoff)) : backoff;
+    int getReconnectWindowSeconds() {
+        return this.reconnectWindowSeconds;
     }
 
     void completeInline(String instanceId, Runnable complete, Runnable abandon) {
@@ -97,11 +96,7 @@ final class WorkItemStream implements AutoCloseable {
             abandon.run();
             recordSettlement();
         } catch (RuntimeException e) {
-            if (this.readContext != null && e instanceof StatusRuntimeException
-                    && ((StatusRuntimeException) e).getStatus().getCode() == Status.Code.NOT_FOUND) {
-                logger.log(Level.FINE, "Worker no longer owns the delivery for {0}.", instanceId);
-                return;
-            }
+            // Even NOT_FOUND can come from the Scheduler before it handles the token.
             logger.log(Level.WARNING, "Could not confirm abandonment for '" + instanceId + "'.", e);
             if (this.readContext == null) {
                 throw e;
@@ -111,10 +106,12 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     private synchronized void requestReconnect() {
-        if (this.draining || !this.acceptingRecovery) {
+        if (isDraining() || !this.acceptingRecovery) {
             return;
         }
-        this.draining = true;
+        // Freeze this reconnect's window now. A later settlement resets only future reconnects.
+        this.reconnectWindowSeconds = this.settlementBackoffSeconds.updateAndGet(
+                previous -> Math.max(1, Math.min(30, 2 * previous)));
         this.deadline = new Timer("durabletask-stream-drain", true);
         this.deadline.schedule(new TimerTask() {
             @Override
@@ -149,8 +146,8 @@ final class WorkItemStream implements AutoCloseable {
     }
 
     private void recordSettlement() {
-        if (this.readContext != null && !this.settled) {
-            this.settled = true;
+        if (this.settlementBackoffSeconds != null && this.settlementBackoffSeconds.get() != 0) {
+            this.settlementBackoffSeconds.set(0);
         }
     }
 

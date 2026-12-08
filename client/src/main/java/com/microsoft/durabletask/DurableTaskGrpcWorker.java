@@ -220,10 +220,10 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                 this.dataConverter,
                 logger);
 
-        long settlementBackoffSeconds = 0;
+        AtomicInteger settlementBackoffSeconds = this.reconnectOnUnconfirmedAbandonment ? new AtomicInteger() : null;
         while (!Thread.currentThread().isInterrupted() && !this.workItemExecutor.isShutdown()) {
             long retryDelayMillis = 0;
-            WorkItemStream stream = new WorkItemStream(this.reconnectOnUnconfirmedAbandonment, Duration.ofSeconds(30));
+            WorkItemStream stream = new WorkItemStream(settlementBackoffSeconds, Duration.ofSeconds(30));
             try {
                 if (this.reconnectOnUnconfirmedAbandonment) {
                     this.recoverableStreams.add(stream);
@@ -593,10 +593,9 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
             if (Thread.currentThread().isInterrupted() || this.workItemExecutor.isShutdown()) {
                 return;
             }
-            settlementBackoffSeconds = stream.nextSettlementBackoffSeconds(settlementBackoffSeconds);
             if (stream.isDraining()) {
                 // Spread a fleet's reconnects across the upper half of the backoff window.
-                long windowMillis = TimeUnit.SECONDS.toMillis(settlementBackoffSeconds);
+                long windowMillis = TimeUnit.SECONDS.toMillis(stream.getReconnectWindowSeconds());
                 retryDelayMillis = ThreadLocalRandom.current().nextLong(windowMillis / 2, windowMillis + 1);
                 logger.log(Level.INFO, "Reconnecting after unconfirmed abandonment in {0} ms.", retryDelayMillis);
             }
