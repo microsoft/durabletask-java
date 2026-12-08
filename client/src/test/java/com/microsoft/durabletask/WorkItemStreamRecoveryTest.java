@@ -148,6 +148,20 @@ class WorkItemStreamRecoveryTest {
     }
 
     @Test
+    void unansweredActivityAbandonmentDoesNotBlockPollingForever() throws Exception {
+        sidecar.holdAbandonment = true;
+        Subscription original = startWorker(true);
+        WorkItem.Builder activity = WorkItem.newBuilder()
+                .setActivityRequest(ActivityRequest.newBuilder().setName("echo"));
+        original.send(activity.setCompletionToken("first").build());
+        assertEquals("first", take(sidecar.abandoned));
+        assertTrue(original.cancelled.await(15, SECONDS), "The unanswered RPC must not prevent stream recovery");
+        Subscription replacement = take(sidecar.subscriptions);
+        replacement.send(activity.setCompletionToken("redelivered").build());
+        assertEquals("redelivered", take(sidecar.completed));
+    }
+
+    @Test
     void drainDeadlineCancelsEvenWhenReaderHasNotReturned() throws Exception {
         try (WorkItemStream stream = new WorkItemStream(true, Duration.ofMillis(100))) {
             stream.open(TaskHubSidecarServiceGrpc.newBlockingStub(channel), GetWorkItemsRequest.getDefaultInstance());
@@ -255,6 +269,7 @@ class WorkItemStreamRecoveryTest {
         final BlockingQueue<String> activityResults = new LinkedBlockingQueue<>();
         final BlockingQueue<StreamObserver<CompleteTaskResponse>> heldCompletions = new LinkedBlockingQueue<>();
         Status abandonStatus = Status.UNAVAILABLE;
+        boolean holdAbandonment;
 
         @Override
         public void getWorkItems(GetWorkItemsRequest request, StreamObserver<WorkItem> observer) {
@@ -306,6 +321,10 @@ class WorkItemStreamRecoveryTest {
         }
 
         private <T> void abandon(String token, StreamObserver<T> observer, T response) {
+            if (holdAbandonment) {
+                abandoned.add(token);
+                return;
+            }
             if (abandonStatus.isOk()) {
                 reply(observer, response);
             } else {

@@ -42,6 +42,7 @@ import java.util.stream.Stream;
  */
 public final class DurableTaskGrpcWorker implements AutoCloseable {
     private static final int DEFAULT_PORT = 4001;
+    private static final int ABANDONMENT_TIMEOUT_SECONDS = 5;
     static final int DEFAULT_MAX_WORK_ITEM_THREADS = 100;
     private static final Logger logger = Logger.getLogger(DurableTaskGrpcWorker.class.getPackage().getName());
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(0);
@@ -404,7 +405,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                                 case REJECT:
                                 default:
                                     stream.abandon(orchestratorRequest.getInstanceId(), () ->
-                                        this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
+                                        abandonmentClient().abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
                                                 .setCompletionToken(workItem.getCompletionToken()).build()));
                             }
                         }                        
@@ -458,7 +459,7 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
                         }
 
                         stream.completeInline(activityInstanceId, () -> this.sidecarClient.completeActivityTask(responseBuilder.build()),
-                                () -> this.sidecarClient.abandonTaskActivityWorkItem(AbandonActivityTaskRequest.newBuilder()
+                                () -> abandonmentClient().abandonTaskActivityWorkItem(AbandonActivityTaskRequest.newBuilder()
                                         .setCompletionToken(workItem.getCompletionToken()).build()));
                     } else if (requestType == RequestCase.ENTITYREQUEST) {
                         EntityBatchRequest entityRequest = workItem.getEntityRequest();
@@ -587,13 +588,20 @@ public final class DurableTaskGrpcWorker implements AutoCloseable {
 
     private void completeOrchestratorTaskOrAbandon(WorkItemStream stream, OrchestratorResponse response) {
         stream.completeInline(response.getInstanceId(), () -> this.completeOrchestratorTaskWithChunking(response),
-                () -> this.sidecarClient.abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
+                () -> abandonmentClient().abandonTaskOrchestratorWorkItem(AbandonOrchestrationTaskRequest.newBuilder()
                         .setCompletionToken(response.getCompletionToken()).build()));
     }
 
     private void abandonEntity(WorkItem workItem) {
-        this.sidecarClient.abandonTaskEntityWorkItem(AbandonEntityTaskRequest.newBuilder()
+        abandonmentClient().abandonTaskEntityWorkItem(AbandonEntityTaskRequest.newBuilder()
                 .setCompletionToken(workItem.getCompletionToken()).build());
+    }
+
+    private TaskHubSidecarServiceBlockingStub abandonmentClient() {
+        // Create the relative deadline at the point of use, not when the long-lived worker starts.
+        return this.reconnectOnUnconfirmedAbandonment
+                ? this.sidecarClient.withDeadlineAfter(ABANDONMENT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                : this.sidecarClient;
     }
 
     /**

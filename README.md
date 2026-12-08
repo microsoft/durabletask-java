@@ -124,7 +124,9 @@ or the corresponding `DurableTaskSchedulerClientExtensions` and
 Workers configured with `DurableTaskSchedulerWorkerExtensions` reconnect their
 work-item stream if abandonment cannot be confirmed. A confirmed abandonment
 or a `NOT_FOUND` response (the worker no longer owns the delivery) leaves the
-stream open. The worker allows up to 30 seconds for the current read and other
+stream open. With recovery enabled, each abandonment RPC has a five-second
+deadline. If it expires, the outcome is unknown and the worker starts draining.
+The worker allows up to 30 seconds for the current read and other
 handlers to finish before cancelling the stream, not the handlers. An activity
 still running at that point can overlap redelivery; keep side effects idempotent.
 To disable recovery on an upgraded worker, call `setReconnectOnUnconfirmedAbandonment(false)`
