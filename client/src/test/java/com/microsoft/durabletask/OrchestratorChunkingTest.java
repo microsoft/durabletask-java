@@ -623,10 +623,12 @@ public class OrchestratorChunkingTest {
 
     private void invokeCompletionRecovery(DurableTaskGrpcWorker worker) throws Exception {
         Method method = DurableTaskGrpcWorker.class.getDeclaredMethod(
-                "completeOrchestratorTaskOrAbandon", OrchestratorResponse.class);
+                "completeOrchestratorTaskOrAbandon", WorkItemStream.class, OrchestratorResponse.class);
         method.setAccessible(true);
-        method.invoke(worker, OrchestratorResponse.newBuilder()
-                .setInstanceId("completion-instance").setCompletionToken("completion-token").build());
+        try (WorkItemStream stream = new WorkItemStream(null, java.time.Duration.ofSeconds(30))) {
+            method.invoke(worker, stream, OrchestratorResponse.newBuilder()
+                    .setInstanceId("completion-instance").setCompletionToken("completion-token").build());
+        }
     }
 
     // ==================== Helpers ====================

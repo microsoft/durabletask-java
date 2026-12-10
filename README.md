@@ -119,6 +119,66 @@ through `DurableTaskSchedulerClientOptions`, `DurableTaskSchedulerWorkerOptions`
 or the corresponding `DurableTaskSchedulerClientExtensions` and
 `DurableTaskSchedulerWorkerExtensions` convenience methods.
 
+### Worker recovery and rolling upgrades
+
+Workers configured with `DurableTaskSchedulerWorkerExtensions` reconnect their
+work-item stream if abandonment cannot be confirmed. A successful abandonment RPC
+leaves the stream open. DTS rejects stale completion tokens with `NOT_FOUND` after
+redelivery, but `NOT_FOUND` on abandonment is not proof of lost ownership: a missing
+hub or masked authorization denial can return it before DTS handles the token.
+With recovery enabled, each abandonment RPC has a five-second
+deadline, including the Scheduler credential lookup. Worker token refreshes wait
+at most 30 seconds, or less if the RPC or its gRPC context has an earlier deadline.
+Cancelling the stream also cancels a pending credential refresh for that read.
+The refresh timeout is not a deadline on the work-item stream. If abandonment times out, the
+outcome is unknown and the worker starts draining.
+The first unconfirmed abandonment starts one 30-second drain. The worker stops
+polling for new items, but handles a delivery returned by a read already in progress.
+Later failures and health pings do not extend the drain. Java does not set a
+heartbeat-expiry timer or a deadline on `GetWorkItems`. A transport failure can
+still end that RPC; it does not shorten a drain already in progress on this worker.
+Explicit worker shutdown stops accepting deliveries immediately. It interrupts an
+active recovery drain; on healthy recovery-enabled streams it gives accepted work
+the existing shared ten-second shutdown grace period to settle before disconnecting.
+A caller-owned channel is never closed by the worker.
+
+Drain expiry cancels the stream, not the handlers. An activity or orchestration
+running on the polling thread must return before **this worker** can reconnect,
+but another worker can already receive the redelivery. Entity handlers can
+outlive their stream on the shared executor: the replacement stream advertises
+the same configured entity concurrency, without subtracting those handlers.
+If the executor is saturated, an entity runs on the polling thread and delays
+further polling.
+
+An activity can also run again **after its code succeeded** if the backend did
+not accept its result. For example, an oversized activity result can repeatedly
+fail completion with `RESOURCE_EXHAUSTED`. Java checks individual orchestrator
+actions before sending them; it does not apply that size check to activity results.
+A confirmed abandonment allows redelivery without a reconnect. If abandonment
+cannot be confirmed, the worker backs off and reconnects. Neither path limits
+how many times the backend may redeliver the work or fixes a deterministic failure.
+Use a stable operation ID to deduplicate external side effects across deliveries.
+If the same result keeps failing, reduce its size or return a reference to stored
+data. `RESOURCE_EXHAUSTED` alone does not establish that the failure is permanent.
+
+To disable recovery on an upgraded worker, call `setReconnectOnUnconfirmedAbandonment(false)`
+**after** configuring the Scheduler builder.
+
+Old and new workers can share a task hub during rollout. There is no change to
+the wire protocol, orchestration history, or completion tokens. Only an upgraded
+worker can recover its own stream; an eligible worker of either version can
+receive redelivered work. An older worker can still strand its own delivery.
+
+Within one application, upgrade `durabletask-client` and `durabletask-azuremanaged`
+together, or upgrade the client first. The new Scheduler extension calls a new
+client builder method: forcing an older client JAR can cause `NoSuchMethodError`
+at worker setup. An older extension with a newer client retains the old default.
+
+If you pass a Scheduler channel directly to `DurableTaskGrpcWorkerBuilder.grpcChannel`,
+set `setReconnectOnUnconfirmedAbandonment(true)` on the builder to opt in.
+Leave it disabled for other backends unless they release outstanding deliveries
+on disconnect and reject stale completion tokens.
+
 ### Token audience
 
 Set `resourceId` using `setResourceId(...)` on either options class, the optional

@@ -32,6 +32,7 @@ public final class DurableTaskGrpcWorkerBuilder {
     private boolean autoGenerateWorkItemFilters;
     final List<ClientInterceptor> interceptors = new ArrayList<>();
     boolean supportsLargePayloads;
+    boolean reconnectOnUnconfirmedAbandonment;
 
     /**
      * Default maximum chunk size in bytes for orchestrator responses, matching the .NET
@@ -232,6 +233,19 @@ public final class DurableTaskGrpcWorkerBuilder {
      */
     public DurableTaskGrpcWorkerBuilder grpcChannel(Channel channel) {
         this.channel = channel;
+        return this;
+    }
+
+    /**
+     * Reconnects the work-item stream when abandonment cannot be confirmed. Enable only for backends
+     * that release outstanding deliveries on disconnect and reject stale completion tokens.
+     * The Azure Durable Task Scheduler worker extensions enable this automatically.
+     *
+     * @param enabled whether to reconnect after unconfirmed abandonment (default: false)
+     * @return this builder object
+     */
+    public DurableTaskGrpcWorkerBuilder setReconnectOnUnconfirmedAbandonment(boolean enabled) {
+        this.reconnectOnUnconfirmedAbandonment = enabled;
         return this;
     }
 
