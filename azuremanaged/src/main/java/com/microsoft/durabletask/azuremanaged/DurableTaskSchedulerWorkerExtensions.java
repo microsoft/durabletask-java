@@ -144,12 +144,13 @@ public final class DurableTaskSchedulerWorkerExtensions {
 
     // Private helper methods to reduce code duplication
     private static DurableTaskGrpcWorkerBuilder createBuilderFromOptions(DurableTaskSchedulerWorkerOptions options) {
-        Channel grpcChannel = options.createGrpcChannel();
-        return new DurableTaskGrpcWorkerBuilder().grpcChannel(grpcChannel);
+        DurableTaskGrpcWorkerBuilder builder = new DurableTaskGrpcWorkerBuilder();
+        configureBuilder(builder, options);
+        return builder;
     }
 
     private static void configureBuilder(DurableTaskGrpcWorkerBuilder builder, DurableTaskSchedulerWorkerOptions options) {
         Channel grpcChannel = options.createGrpcChannel();
-        builder.grpcChannel(grpcChannel);
+        builder.grpcChannel(grpcChannel).setReconnectOnUnconfirmedAbandonment(true);
     }
 } 

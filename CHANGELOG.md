@@ -1,5 +1,7 @@
 ## Unreleased
 
+* Azure Durable Task Scheduler worker builders now reconnect the affected work-item stream when abandonment cannot be confirmed, allowing outstanding work to be redelivered without restarting the worker.
+
 ## v1.11.0
 * Preserve host-provided Durable Functions management URL query parameters and support null, empty, or `?`-prefixed binding queries without extra URL separators. Key-free URLs are controlled by the host's opt-in setting; existing URL authentication remains unchanged by default. ([#313](https://github.com/microsoft/durabletask-java/pull/313))
 * Send a unique `hostname:pid:uuid` identifier in the `workerid` gRPC header for each worker instance, matching Python. Retain the ID across requests and reconnects while keeping IDs distinct for workers sharing a channel or builder. ([#314](https://github.com/microsoft/durabletask-java/pull/314))

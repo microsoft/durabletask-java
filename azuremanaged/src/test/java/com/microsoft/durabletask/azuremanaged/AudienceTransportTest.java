@@ -3,6 +3,7 @@
 
 package com.microsoft.durabletask.azuremanaged;
 
+import com.azure.core.credential.AccessToken;
 import com.google.protobuf.Empty;
 import com.microsoft.durabletask.DurableTaskClient;
 import com.microsoft.durabletask.DurableTaskGrpcWorker;
@@ -18,6 +19,8 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.ServerServiceDefinition;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.ClientCalls;
 import io.grpc.stub.ServerCalls;
@@ -25,18 +28,24 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
+import reactor.core.publisher.Mono;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -114,6 +123,81 @@ class AudienceTransportTest {
                 assertTrue(channel.awaitTermination(10, TimeUnit.SECONDS));
             }
             assertTrue(server.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void workerRpcDeadlineBoundsCredentialCodeBeforeItReturnsAPublisher() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ManagedChannel channel = (ManagedChannel) new DurableTaskSchedulerWorkerOptions()
+                .setEndpointAddress("http://127.0.0.1:1").setTaskHubName("test-hub")
+                .setCredential(context -> {
+                    entered.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return Mono.<AccessToken>never();
+                }).createGrpcChannel();
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                StatusRuntimeException failure = assertThrows(StatusRuntimeException.class, () ->
+                        ClientCalls.blockingUnaryCall(channel, ResourceIdTest.METHOD,
+                                CallOptions.DEFAULT.withDeadlineAfter(1, TimeUnit.SECONDS), Empty.getDefaultInstance()));
+                assertEquals(Status.Code.DEADLINE_EXCEEDED, failure.getStatus().getCode());
+            });
+            assertEquals(0, entered.getCount(), "The credential must have been invoked");
+        } finally {
+            release.countDown();
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void workerShutdownAndRpcDeadlineDoNotWaitForCredentialCleanup(boolean shutdown) throws Exception {
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CountDownLatch cleanupStarted = new CountDownLatch(1);
+        CountDownLatch releaseCleanup = new CountDownLatch(1);
+        ManagedChannel channel = (ManagedChannel) new DurableTaskSchedulerWorkerOptions()
+                .setEndpointAddress("http://127.0.0.1:1").setTaskHubName("test-hub")
+                .setCredential(context -> Mono.<AccessToken>create(sink -> {
+                    sink.onCancel(() -> {
+                        cleanupStarted.countDown();
+                        try {
+                            releaseCleanup.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                    subscribed.countDown();
+                })).createGrpcChannel();
+        ExecutorService calls = Executors.newFixedThreadPool(2);
+        try (DurableTaskGrpcWorker worker = new DurableTaskGrpcWorkerBuilder()
+                .grpcChannel(channel).setReconnectOnUnconfirmedAbandonment(true).build()) {
+            try {
+                Future<?> request = shutdown ? calls.submit(worker::startAndBlock) : calls.submit(() -> {
+                    StatusRuntimeException error = assertThrows(StatusRuntimeException.class, () ->
+                            ClientCalls.blockingUnaryCall(channel, ResourceIdTest.METHOD,
+                                    CallOptions.DEFAULT.withDeadlineAfter(2, TimeUnit.SECONDS), Empty.getDefaultInstance()));
+                    assertEquals(Status.Code.DEADLINE_EXCEEDED, error.getStatus().getCode());
+                });
+                assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+                Future<?> close = shutdown ? calls.submit(worker::close) : null;
+                assertTrue(cleanupStarted.await(5, TimeUnit.SECONDS));
+                if (close != null) {
+                    close.get(5, TimeUnit.SECONDS);
+                }
+                request.get(5, TimeUnit.SECONDS);
+                assertFalse(channel.isShutdown());
+            } finally {
+                releaseCleanup.countDown();
+            }
+        } finally {
+            calls.shutdownNow();
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
