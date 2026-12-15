@@ -22,6 +22,9 @@ extends:
 
     stages:
     - stage: release
+      variables:
+        # Allow the ESRP task's Node 20 handler to run on the agent's Node 24 runtime.
+        AGENT_RESTRICT_EOL_NODE_VERSIONS: 'true'
       jobs:
       - job: durabletask_client
         templateContext:
@@ -35,7 +38,7 @@ extends:
             targetPath: $(System.DefaultWorkingDirectory)/drop
 
         steps:
-        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@9
+        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@14
           displayName: 'Release durabletask-client'
           inputs:
             connectedservicename: 'dtfx-internal-esrp-prod'
@@ -61,7 +64,7 @@ extends:
             targetPath: $(System.DefaultWorkingDirectory)/drop
 
         steps:
-        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@9
+        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@14
           displayName: 'Release durabletask-azuremanaged'
           inputs:
             connectedservicename: 'dtfx-internal-esrp-prod'
@@ -87,7 +90,7 @@ extends:
             targetPath: $(System.DefaultWorkingDirectory)/drop
 
         steps:
-        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@9
+        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@14
           displayName: 'Release durabletask-azure-functions'
           inputs:
             connectedservicename: 'dtfx-internal-esrp-prod'
@@ -113,7 +116,7 @@ extends:
             targetPath: $(System.DefaultWorkingDirectory)/drop
 
         steps:
-        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@9
+        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@14
           displayName: 'Release durabletask-azure-blob-payloads'
           inputs:
             connectedservicename: 'dtfx-internal-esrp-prod'
@@ -139,7 +142,7 @@ extends:
             targetPath: $(System.DefaultWorkingDirectory)/drop
 
         steps:
-        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@9
+        - task: SFP.release-tasks.custom-build-release-task.EsrpRelease@14
           displayName: 'Release durabletask-exporthistory'
           inputs:
             connectedservicename: 'dtfx-internal-esrp-prod'
