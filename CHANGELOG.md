@@ -1,5 +1,6 @@
 ## Unreleased
 
+* Allow orchestrations to request a new version on their next execution with `continueAsNew(ContinueAsNewOptions)`. ([#276](https://github.com/microsoft/durabletask-java/issues/276))
 * Azure Durable Task Scheduler worker builders now reconnect the affected work-item stream when abandonment cannot be confirmed, allowing outstanding work to be redelivered without restarting the worker.
 
 ## v1.11.0

@@ -539,6 +539,28 @@ public class IntegrationTests extends IntegrationTestBase {
     }
 
     @Test
+    void continueAsNewWithNewVersion() throws TimeoutException {
+        final String orchestratorName = "continueAsNewWithNewVersion";
+        DurableTaskGrpcWorker worker = this.createWorkerBuilder().addOrchestrator(orchestratorName, ctx -> {
+            String input = ctx.getInput(String.class);
+            if ("start".equals(input)) {
+                ctx.continueAsNew(new ContinueAsNewOptions().setNewInput(ctx.getVersion()).setNewVersion("2.0"));
+            } else {
+                ctx.complete(Arrays.asList(input, ctx.getVersion()));
+            }
+        }).buildAndStart();
+        DurableTaskClient client = this.createClientBuilder().build();
+        try (worker; client) {
+            String instanceId = client.scheduleNewOrchestrationInstance(orchestratorName,
+                    new NewOrchestrationInstanceOptions().setInput("start").setVersion("1.0"));
+
+            OrchestrationMetadata instance = client.waitForInstanceCompletion(instanceId, defaultTimeout, true);
+            assertEquals(OrchestrationRuntimeStatus.COMPLETED, instance.getRuntimeStatus());
+            assertArrayEquals(new String[]{"1.0", "2.0"}, instance.readOutputAs(String[].class));
+        }
+    }
+
+    @Test
     void continueAsNewWithExternalEvents() throws TimeoutException, InterruptedException{
         final String orchestratorName = "continueAsNewWithExternalEvents";
         final String eventName = "MyEvent";
