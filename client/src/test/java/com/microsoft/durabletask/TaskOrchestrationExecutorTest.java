@@ -3,6 +3,7 @@
 
 package com.microsoft.durabletask;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.StringValue;
 import com.google.protobuf.Timestamp;
 import com.microsoft.durabletask.implementation.protobuf.OrchestratorService.*;
@@ -25,6 +26,79 @@ import static org.junit.jupiter.api.Assertions.*;
 public class TaskOrchestrationExecutorTest {
 
     private static final Logger logger = Logger.getLogger(TaskOrchestrationExecutorTest.class.getName());
+
+    @Test
+    void continueAsNew_newVersion_preservesInputAndEvents() throws InvalidProtocolBufferException {
+        CompleteOrchestrationAction action = executeContinueAsNew(ctx -> ctx.continueAsNew(
+                new ContinueAsNewOptions().setNewInput("next").setNewVersion("2.0")));
+
+        assertEquals("\"next\"", action.getResult().getValue());
+        assertEquals("2.0", action.getNewVersion().getValue());
+        assertEquals(1, action.getCarryoverEventsCount());
+    }
+
+    @Test
+    void continueAsNew_emptyVersion_isSentEvenWhenDiscardingEvents() throws InvalidProtocolBufferException {
+        CompleteOrchestrationAction action = executeContinueAsNew(ctx -> ctx.continueAsNew(
+                new ContinueAsNewOptions().setNewVersion("").setPreserveUnprocessedEvents(false)));
+
+        assertFalse(action.hasResult());
+        assertTrue(action.hasNewVersion());
+        assertEquals("", action.getNewVersion().getValue());
+        assertEquals(0, action.getCarryoverEventsCount());
+    }
+
+    @Test
+    void continueAsNew_defaultOptions_omitVersion() throws InvalidProtocolBufferException {
+        CompleteOrchestrationAction action = executeContinueAsNew(ctx -> ctx.continueAsNew(new ContinueAsNewOptions()));
+
+        assertFalse(action.hasResult());
+        assertFalse(action.hasNewVersion());
+        assertEquals(1, action.getCarryoverEventsCount());
+    }
+
+    @Test
+    void continueAsNew_nullInput_preservesUnprocessedEvents() throws InvalidProtocolBufferException {
+        CompleteOrchestrationAction action = executeContinueAsNew(ctx -> ctx.continueAsNew(null));
+
+        assertFalse(action.hasResult());
+        assertFalse(action.hasNewVersion());
+        assertEquals(1, action.getCarryoverEventsCount());
+        assertEquals("pending", action.getCarryoverEvents(0).getEventRaised().getName());
+    }
+
+    @Test
+    void continueAsNew_existingOverload_canDiscardEvents() throws InvalidProtocolBufferException {
+        CompleteOrchestrationAction action = executeContinueAsNew(ctx -> ctx.continueAsNew(42, false));
+
+        assertEquals("42", action.getResult().getValue());
+        assertFalse(action.hasNewVersion());
+        assertEquals(0, action.getCarryoverEventsCount());
+    }
+
+    private static CompleteOrchestrationAction executeContinueAsNew(TaskOrchestration orchestration)
+            throws InvalidProtocolBufferException {
+        OrchestratorRequest request = OrchestratorRequest.newBuilder()
+                .setInstanceId("test-instance")
+                .addNewEvents(HistoryEvent.newBuilder()
+                        .setOrchestratorStarted(OrchestratorStartedEvent.getDefaultInstance()))
+                .addNewEvents(HistoryEvent.newBuilder()
+                        .setExecutionStarted(ExecutionStartedEvent.newBuilder()
+                                .setName("ContinueAsNew")
+                                .setVersion(StringValue.of("1.0"))
+                                .setOrchestrationInstance(OrchestrationInstance.newBuilder()
+                                        .setInstanceId("test-instance"))))
+                .addNewEvents(HistoryEvent.newBuilder()
+                        .setEventRaised(EventRaisedEvent.newBuilder().setName("pending")))
+                .build();
+
+        OrchestratorResponse response = OrchestratorResponse.parseFrom(
+                OrchestrationRunner.loadAndRun(request.toByteArray(), orchestration));
+        assertEquals(1, response.getActionsCount());
+        CompleteOrchestrationAction action = response.getActions(0).getCompleteOrchestration();
+        assertEquals(OrchestrationStatus.ORCHESTRATION_STATUS_CONTINUED_AS_NEW, action.getOrchestrationStatus());
+        return action;
+    }
 
     @Test
     void execute_unregisteredOrchestrationType_failsWithDescriptiveMessage() {

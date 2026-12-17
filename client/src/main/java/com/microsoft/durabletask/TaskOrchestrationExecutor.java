@@ -143,6 +143,7 @@ final class TaskOrchestrationExecutor {
         private int sequenceNumber;
         private boolean continuedAsNew;
         private Object continuedAsNewInput;
+        private String continuedAsNewVersion;
         private boolean preserveUnprocessedEvents;
         private Object customStatus;
         private TraceContext parentTraceContext;
@@ -411,6 +412,18 @@ final class TaskOrchestrationExecutor {
 
         @Override
         public void continueAsNew(Object input, boolean preserveUnprocessedEvents) {
+            this.continueAsNew(input, preserveUnprocessedEvents, null);
+        }
+
+        @Override
+        public void continueAsNew(@Nullable ContinueAsNewOptions options) {
+            if (options == null) {
+                options = new ContinueAsNewOptions();
+            }
+            this.continueAsNew(options.getNewInput(), options.isPreserveUnprocessedEvents(), options.getNewVersion());
+        }
+
+        private void continueAsNew(Object input, boolean preserveUnprocessedEvents, @Nullable String newVersion) {
             Helpers.throwIfOrchestratorComplete(this.isComplete);
             if (this.isInCriticalSection) {
                 throw new IllegalStateException(
@@ -420,6 +433,7 @@ final class TaskOrchestrationExecutor {
 
             this.continuedAsNew = true;
             this.continuedAsNewInput = input;
+            this.continuedAsNewVersion = newVersion;
             this.preserveUnprocessedEvents = preserveUnprocessedEvents;
 
             // The ContinueAsNewInterruption exception allows the orchestration to complete immediately and return back
@@ -1628,6 +1642,11 @@ final class TaskOrchestrationExecutor {
 
             if (failureDetails != null) {
                 builder.setFailureDetails(failureDetails.toProto());
+            }
+
+            if (runtimeStatus == OrchestrationStatus.ORCHESTRATION_STATUS_CONTINUED_AS_NEW
+                    && this.continuedAsNewVersion != null) {
+                builder.setNewVersion(StringValue.of(this.continuedAsNewVersion));
             }
 
             if (this.continuedAsNew && this.preserveUnprocessedEvents) {

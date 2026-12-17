@@ -377,6 +377,30 @@ public interface TaskOrchestrationContext {
     void continueAsNew(Object input, boolean preserveUnprocessedEvents);
 
     /**
+     * Restarts the orchestration with an optional new version, input and event preservation settings.
+     * See {@link #continueAsNew(Object, boolean)} for details on restarting an orchestration.
+     * <p>
+     * This example moves the next execution to version 2.0 and preserves unprocessed events.
+     * <pre>{@code
+     * ctx.continueAsNew(new ContinueAsNewOptions().setNewInput(state).setNewVersion("2.0"));
+     * }</pre>
+     *
+     * @param options the restart options, or {@code null} to restart with null input and preserve unprocessed events
+     * @throws UnsupportedOperationException if this context does not support changing the version
+     */
+    default void continueAsNew(@Nullable ContinueAsNewOptions options) {
+        if (options == null) {
+            // A literal null now selects this overload instead of continueAsNew(Object).
+            this.continueAsNew((Object) null);
+            return;
+        }
+        if (options.getNewVersion() != null) {
+            throw new UnsupportedOperationException("This context does not support changing the orchestration version.");
+        }
+        this.continueAsNew(options.getNewInput(), options.isPreserveUnprocessedEvents());
+    }
+
+    /**
      * Sends an external event to another orchestration instance.
      *
      * @param instanceID the unique ID of the receiving orchestration instance.
