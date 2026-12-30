@@ -79,6 +79,18 @@ supplied, all three are exported.
 The worker ensures the export container exists before every upload, recreating it if it was deleted between
 exports. The storage credential therefore also needs permission to create the container.
 
+### Relative path segments
+
+`rejectRelativePathSegments` defaults to `false` for compatibility. To opt in, call
+`storage.setRejectRelativePathSegments(true)` before registering the client and worker. The client checks the
+resolved container and prefix before submitting a job. The worker uses its own setting before creating a container
+or uploading a blob, including for already queued exports.
+
+When enabled, only whole `.` and `..` segments are rejected. The check recognizes `/` and `\` separators and
+one level of URI encoding for dots and separators. It does not rewrite names: prefixes such as `orders/2026/`
+and `v1.2/.folder/` still work. Review existing destinations and replace jobs that use relative segments before
+enabling this option. The default is planned to change to `true` in the next major version.
+
 ## Export format
 
 Each blob holds the instance's full history using .NET-style history-event JSON. Golden fixtures cover core event serialization and the legacy entity-message encoding produced by the .NET SDK and `Microsoft.Azure.DurableTask.Core`:

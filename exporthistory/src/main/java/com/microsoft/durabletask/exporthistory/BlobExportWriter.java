@@ -30,6 +30,7 @@ import java.util.zip.GZIPOutputStream;
 final class BlobExportWriter {
 
     private final BlobServiceClient serviceClient;
+    private final boolean rejectRelativePathSegments;
 
     /**
      * Creates a {@code BlobExportWriter} from storage options.
@@ -38,6 +39,20 @@ final class BlobExportWriter {
      * @throws IllegalArgumentException if neither connection string nor account URI/credential are provided
      */
     BlobExportWriter(ExportHistoryStorageOptions options) {
+        this(createServiceClient(options), options);
+    }
+
+    /** Package-private constructor for testing with an injected service client. */
+    BlobExportWriter(BlobServiceClient serviceClient) {
+        this(serviceClient, new ExportHistoryStorageOptions());
+    }
+
+    BlobExportWriter(BlobServiceClient serviceClient, ExportHistoryStorageOptions options) {
+        this.serviceClient = serviceClient;
+        this.rejectRelativePathSegments = options.isRejectRelativePathSegments();
+    }
+
+    private static BlobServiceClient createServiceClient(ExportHistoryStorageOptions options) {
         if (options == null) {
             throw new IllegalArgumentException("options must not be null.");
         }
@@ -61,22 +76,17 @@ final class BlobExportWriter {
                 null);
 
         if (hasIdentityAuth) {
-            this.serviceClient = new BlobServiceClientBuilder()
+            return new BlobServiceClientBuilder()
                     .endpoint(options.getAccountUri().toString())
                     .credential(options.getCredential())
                     .retryOptions(retryOptions)
                     .buildClient();
         } else {
-            this.serviceClient = new BlobServiceClientBuilder()
+            return new BlobServiceClientBuilder()
                     .connectionString(options.getConnectionString())
                     .retryOptions(retryOptions)
                     .buildClient();
         }
-    }
-
-    /** Package-private constructor for testing with an injected service client. */
-    BlobExportWriter(BlobServiceClient serviceClient) {
-        this.serviceClient = serviceClient;
     }
 
     /**
@@ -95,6 +105,10 @@ final class BlobExportWriter {
         }
         if (blobPath == null || blobPath.isEmpty()) {
             throw new IllegalArgumentException("Blob path must not be null or empty.");
+        }
+        if (this.rejectRelativePathSegments && ExportBlobNaming.hasRelativePathSegment(containerName, blobPath)) {
+            throw new IllegalArgumentException(
+                    "Blob container name and path must not contain '.' or '..' path segments.");
         }
         BlobContainerClient containerClient = this.serviceClient.getBlobContainerClient(containerName);
         containerClient.createIfNotExists();

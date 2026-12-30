@@ -10,6 +10,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Computes export blob names and paths. The blob name is a lowercase-hex SHA-256 hash of
@@ -23,7 +24,18 @@ final class ExportBlobNaming {
     private static final DateTimeFormatter TIMESTAMP_DATE_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss");
 
+    // Match one level of URI escaping for dots and separators without decoding or rewriting blob names.
+    private static final String SEPARATOR = "[/\\\\]|%2f|%5c";
+    private static final Pattern RELATIVE_PATH_SEGMENT = Pattern.compile(
+            "(?:^|" + SEPARATOR + ")(?:\\.|%2e){1,2}(?:" + SEPARATOR + "|\\z)",
+            Pattern.CASE_INSENSITIVE);
+
     private ExportBlobNaming() {
+    }
+
+    static boolean hasRelativePathSegment(String container, String prefixOrPath) {
+        return RELATIVE_PATH_SEGMENT.matcher(container).find()
+                || (prefixOrPath != null && RELATIVE_PATH_SEGMENT.matcher(prefixOrPath).find());
     }
 
     /**

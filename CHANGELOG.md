@@ -1,6 +1,7 @@
 ## Unreleased
 
 * Azure Durable Task Scheduler worker builders now reconnect the affected work-item stream when abandonment cannot be confirmed, allowing outstanding work to be redelivered without restarting the worker.
+* Add `ExportHistoryStorageOptions.setRejectRelativePathSegments(true)` to reject standalone `.` and `..` segments in history export destinations at job submission and before storage writes. The option defaults to `false` for compatibility.
 
 ## v1.11.0
 * Preserve host-provided Durable Functions management URL query parameters and support null, empty, or `?`-prefixed binding queries without extra URL separators. Key-free URLs are controlled by the host's opt-in setting; existing URL authentication remains unchanged by default. ([#313](https://github.com/microsoft/durabletask-java/pull/313))
