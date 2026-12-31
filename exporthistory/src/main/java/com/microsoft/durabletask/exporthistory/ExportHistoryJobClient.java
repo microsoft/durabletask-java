@@ -65,6 +65,11 @@ public final class ExportHistoryJobClient {
         if (container == null || container.isEmpty()) {
             throw new ExportJobClientValidationException("Blob container name must not be null or empty.");
         }
+        if (this.storageOptions.isRejectRelativePathSegments()
+                && ExportBlobNaming.hasRelativePathSegment(container, prefix)) {
+            throw new ExportJobClientValidationException(
+                    "Blob container name and prefix must not contain '.' or '..' path segments.");
+        }
 
         ExportDestination destination = new ExportDestination(container);
         destination.setPrefix(prefix);

@@ -37,6 +37,7 @@ public final class ExportHistoryStorageOptions {
     private TokenCredential credential;
     private String containerName = "";
     private String prefix;
+    private boolean rejectRelativePathSegments;
 
     /**
      * Gets the Azure Storage connection string.
@@ -142,6 +143,28 @@ public final class ExportHistoryStorageOptions {
      */
     public ExportHistoryStorageOptions setPrefix(@Nullable String prefix) {
         this.prefix = prefix;
+        return this;
+    }
+
+    /**
+     * @return whether to reject standalone {@code .} and {@code ..} path segments in export destinations
+     *         (default {@code false})
+     */
+    public boolean isRejectRelativePathSegments() {
+        return this.rejectRelativePathSegments;
+    }
+
+    /**
+     * Sets whether to reject {@code .} and {@code ..} segments in the container name and blob prefix.
+     * Both slashes and backslashes separate segments, including their URI-encoded forms.
+     * Enable on the client to reject jobs before submission and on the worker to check job creation
+     * and previously queued exports.
+     *
+     * @param rejectRelativePathSegments whether to reject relative path segments
+     * @return this options object
+     */
+    public ExportHistoryStorageOptions setRejectRelativePathSegments(boolean rejectRelativePathSegments) {
+        this.rejectRelativePathSegments = rejectRelativePathSegments;
         return this;
     }
 }

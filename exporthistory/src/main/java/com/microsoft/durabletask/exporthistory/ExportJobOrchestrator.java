@@ -3,6 +3,7 @@
 package com.microsoft.durabletask.exporthistory;
 
 import com.microsoft.durabletask.EntityInstanceId;
+import com.microsoft.durabletask.EntityOperationFailedException;
 import com.microsoft.durabletask.RetryPolicy;
 import com.microsoft.durabletask.Task;
 import com.microsoft.durabletask.TaskOptions;
@@ -47,6 +48,7 @@ final class ExportJobOrchestrator implements TaskOrchestration {
         ExportJobRunRequest input = ctx.getInput(ExportJobRunRequest.class);
         EntityInstanceId jobEntityId = input.getJobEntityId();
         String jobId = jobEntityId.getKey();
+        boolean failedBatchCommitted = false;
         log(ctx, Level.INFO, "Export orchestrator started for job " + jobId);
 
         try {
@@ -115,6 +117,7 @@ final class ExportJobOrchestrator implements TaskOrchestration {
                             + " exported=" + batchResult.exportedCount);
                 } else {
                     commitCheckpoint(ctx, jobEntityId, 0, 0, null, batchResult.failures);
+                    failedBatchCommitted = true;
                     throw new IllegalStateException("Export job '" + jobId + "' batch export failed after "
                             + MAX_RETRY_ATTEMPTS + " retry attempts. " + summarizeFailures(batchResult.failures));
                 }
@@ -127,10 +130,20 @@ final class ExportJobOrchestrator implements TaskOrchestration {
             // treated as failures - rethrow so the runtime can suspend/restart the orchestration.
             throw controlFlow;
         } catch (RuntimeException ex) {
-            // A genuine, unexpected failure while the job is still active. Mark the job failed, then fail the
-            // orchestration. (The await inside markAsFailed may itself yield; that interruption propagates.)
             log(ctx, Level.WARNING, "Export orchestrator failed for job " + jobId + ": " + ex.getMessage());
-            markAsFailed(ctx, jobEntityId, ex.getMessage());
+            try {
+                // Keep this call for replay even when CommitCheckpoint already marked the job failed.
+                markAsFailed(ctx, jobEntityId, ex.getMessage());
+            } catch (EntityOperationFailedException notificationFailure) {
+                String errorType = notificationFailure.getFailureDetails().getErrorType();
+                if (!failedBatchCommitted
+                        || !jobEntityId.equals(notificationFailure.getEntityId())
+                        || !ExportJobTransitions.OP_MARK_AS_FAILED.equals(notificationFailure.getOperationName())
+                        || !ExportJobInvalidTransitionException.class.getName().equals(errorType)) {
+                    throw notificationFailure;
+                }
+                ex.addSuppressed(notificationFailure);
+            }
             throw ex;
         }
     }
