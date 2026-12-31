@@ -26,6 +26,16 @@ final class ExportJob extends AbstractTaskEntity<ExportJobState> {
 
     private static final Logger LOGGER = Logger.getLogger(ExportJob.class.getName());
 
+    private final boolean rejectRelativePathSegments;
+
+    ExportJob() {
+        this(false);
+    }
+
+    ExportJob(boolean rejectRelativePathSegments) {
+        this.rejectRelativePathSegments = rejectRelativePathSegments;
+    }
+
     @Override
     protected Class<ExportJobState> getStateType() {
         return ExportJobState.class;
@@ -55,8 +65,14 @@ final class ExportJob extends AbstractTaskEntity<ExportJobState> {
                     ExportJobStatus.ACTIVE,
                     ExportJobTransitions.OP_CREATE);
         }
-        if (creationOptions.getDestination() == null) {
+        ExportDestination destination = creationOptions.getDestination();
+        if (destination == null) {
             throw new IllegalStateException("Export destination must be populated before reaching the entity.");
+        }
+        if (this.rejectRelativePathSegments
+                && ExportBlobNaming.hasRelativePathSegment(destination.getContainer(), destination.getPrefix())) {
+            throw new IllegalArgumentException(
+                    "Blob container name and prefix must not contain '.' or '..' path segments.");
         }
 
         List<com.microsoft.durabletask.OrchestrationRuntimeStatus> statuses =
@@ -75,7 +91,7 @@ final class ExportJob extends AbstractTaskEntity<ExportJobState> {
         ExportJobConfiguration config = new ExportJobConfiguration(
                 creationOptions.getMode(),
                 filter,
-                creationOptions.getDestination(),
+                destination,
                 creationOptions.getFormat(),
                 creationOptions.getMaxInstancesPerBatch());
 

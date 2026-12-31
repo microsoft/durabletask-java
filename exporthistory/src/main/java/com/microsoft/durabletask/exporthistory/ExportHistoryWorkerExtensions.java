@@ -43,8 +43,9 @@ public final class ExportHistoryWorkerExtensions {
         Objects.requireNonNull(durableTaskClient, "durableTaskClient must not be null");
 
         BlobExportWriter writer = new BlobExportWriter(storage);
+        boolean rejectRelativePathSegments = storage.isRejectRelativePathSegments();
 
-        builder.addEntity(ExportJob.NAME, ExportJob::new);
+        builder.addEntity(ExportJob.NAME, () -> new ExportJob(rejectRelativePathSegments));
 
         builder.addOrchestration(orchestrationFactory(
                 ExportJobOrchestrator.NAME, ExportJobOrchestrator::new));

@@ -83,8 +83,10 @@ exports. The storage credential therefore also needs permission to create the co
 
 `rejectRelativePathSegments` defaults to `false` for compatibility. To opt in, call
 `storage.setRejectRelativePathSegments(true)` before registering the client and worker. The client checks the
-resolved container and prefix before submitting a job. The worker uses its own setting before creating a container
-or uploading a blob, including for already queued exports.
+resolved container and prefix before submitting a job. The worker uses its own setting to reject invalid destinations
+before saving or starting a job, even when an older client submitted it. It also checks already queued exports
+before creating a container or uploading a blob. If a batch exhausts its retries, the job retains the previous
+checkpoint and the original failure details.
 
 When enabled, only whole `.` and `..` segments are rejected. The check recognizes `/` and `\` separators and
 one level of URI encoding for dots and separators. It does not rewrite names: prefixes such as `orders/2026/`

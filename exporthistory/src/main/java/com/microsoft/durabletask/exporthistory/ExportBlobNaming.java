@@ -34,7 +34,7 @@ final class ExportBlobNaming {
     }
 
     static boolean hasRelativePathSegment(String container, String prefixOrPath) {
-        return RELATIVE_PATH_SEGMENT.matcher(container).find()
+        return (container != null && RELATIVE_PATH_SEGMENT.matcher(container).find())
                 || (prefixOrPath != null && RELATIVE_PATH_SEGMENT.matcher(prefixOrPath).find());
     }
 
